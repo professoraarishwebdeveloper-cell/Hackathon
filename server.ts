@@ -18,7 +18,7 @@ import {
   hashToken,
   logActivity,
   pushNotification,
-} from './server/db';
+} from './server/db.js';
 import {
   clearModelCaches,
   fetchAllModels,
@@ -36,15 +36,15 @@ import {
   testSlotConnection,
   type ChatMode,
   type SlotId,
-} from './server/ai';
+} from './server/ai.js';
 import {
   getFeedSourcesInfo,
   isSafeHttpUrl,
   runHackathonSync,
   startSyncScheduler,
   type SyncSourceDiagnostic,
-} from './server/sync';
-import { loadDemoData, unloadDemoData } from './server/demoData';
+} from './server/sync.js';
+import { loadDemoData, unloadDemoData } from './server/demoData.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -755,7 +755,7 @@ app.get('/api/hackathons', requireAuth, async (req: AuthedRequest, res: Response
     lastSyncAt: await getConfig('last_sync_at', ''),
     lastGoodSyncAt: await getConfig('last_good_sync_at', ''),
     nextSyncAt: await getConfig('next_sync_at', ''),
-    lastSyncSources: getJsonConfig<string[]>('last_sync_sources', []),
+    lastSyncSources: await getJsonConfig<string[]>('last_sync_sources', []),
     lastSyncStatus: await getConfig('last_sync_status', 'idle'),
     lastSyncSummary: await getConfig('last_sync_summary', ''),
     prizeThreshold: Number(await getConfig('prize_threshold', '10000')) || 10000,
@@ -2235,7 +2235,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req: AuthedRequ
       aiModelLabel: aiStatus.modelLabel,
       aiMonthlyCap: aiStatus.monthlyCap,
       aiMonthlyUsed: await getMonthlyUsageCount(),
-      majorOrganisers: getJsonConfig<string[]>('major_organisers', []),
+      majorOrganisers: await getJsonConfig<string[]>('major_organisers', []),
       prizeThreshold: Number(await getConfig('prize_threshold', '10000')) || 10000,
       demoMode: await getConfig('demo_mode', 'false') === 'true',
       lastSyncAt: await getConfig('last_sync_at', ''),
@@ -2243,7 +2243,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req: AuthedRequ
       nextSyncAt: await getConfig('next_sync_at', ''),
       lastSyncStatus: await getConfig('last_sync_status', 'idle'),
       lastSyncSummary: await getConfig('last_sync_summary', ''),
-      syncDiagnostics: getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
+      syncDiagnostics: await getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
       feedSources: getFeedSourcesInfo(),
     },
     aiSettings: await getAdminAiSettings(),
