@@ -7,8 +7,8 @@ import {
   parseParticipantCount,
   parsePrizeAmount,
   readBoundedText,
-} from './shared';
-import type { AdapterEvent, HackathonSourceAdapter, SourceFetchResult } from './types';
+} from './shared.js';
+import type { AdapterEvent, HackathonSourceAdapter, SourceFetchResult } from './types.js';
 
 function parseUnstopJson(data: unknown): AdapterEvent[] {
   const items: unknown[] =

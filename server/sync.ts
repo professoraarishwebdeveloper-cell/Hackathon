@@ -1,10 +1,10 @@
-import { dbTransaction, getConfig, getJsonConfig, setConfig } from './db';
-import { mlhAdapter } from './adapters/mlh';
-import { devpostAdapter } from './adapters/devpost';
-import { devfolioAdapter } from './adapters/devfolio';
-import { unstopAdapter } from './adapters/unstop';
-import { isSafeHttpUrl } from './adapters/shared';
-import type { AdapterEvent, HackathonSourceAdapter, SyncSourceDiagnostic } from './adapters/types';
+import { dbTransaction, getConfig, getJsonConfig, setConfig } from './db.js';
+import { mlhAdapter } from './adapters/mlh.js';
+import { devpostAdapter } from './adapters/devpost.js';
+import { devfolioAdapter } from './adapters/devfolio.js';
+import { unstopAdapter } from './adapters/unstop.js';
+import { isSafeHttpUrl } from './adapters/shared.js';
+import type { AdapterEvent, HackathonSourceAdapter, SyncSourceDiagnostic } from './adapters/types.js';
 
 export { isSafeHttpUrl };
 export type { SyncSourceDiagnostic };

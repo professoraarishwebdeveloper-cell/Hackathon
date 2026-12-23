@@ -1,6 +1,6 @@
 import dns from 'dns/promises';
 import net from 'net';
-import { dbAll, dbGet, dbRun, decryptSecret, encryptSecret, getConfig, getJsonConfig, setConfig } from './db';
+import { dbAll, dbGet, dbRun, decryptSecret, encryptSecret, getConfig, getJsonConfig, setConfig } from './db.js';
 
 export const DEFAULT_SYSTEM_PROMPT =
   'You are CrewPilot, the HackCrew workspace assistant helping a 6-person hackathon team brainstorm ideas, compare tech stacks, scope realistic MVPs, review code snippets, and rehearse pitches. Be clear, practical, structured, and concise. Use Markdown formatting when helpful.';

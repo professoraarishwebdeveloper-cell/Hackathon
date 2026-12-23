@@ -1,4 +1,4 @@
-import { dbGet, dbTransaction } from './db';
+import { dbGet, dbTransaction } from './db.js';
 
 /**
  * Explicitly opt-in Demo Mode dataset.

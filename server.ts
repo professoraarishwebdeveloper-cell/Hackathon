@@ -18,7 +18,7 @@ import {
   hashToken,
   logActivity,
   pushNotification,
-} from './server/db';
+} from './server/db.js';
 import {
   clearModelCaches,
   fetchAllModels,
@@ -36,15 +36,15 @@ import {
   testSlotConnection,
   type ChatMode,
   type SlotId,
-} from './server/ai';
+} from './server/ai.js';
 import {
   getFeedSourcesInfo,
   isSafeHttpUrl,
   runHackathonSync,
   startSyncScheduler,
   type SyncSourceDiagnostic,
-} from './server/sync';
-import { loadDemoData, unloadDemoData } from './server/demoData';
+} from './server/sync.js';
+import { loadDemoData, unloadDemoData } from './server/demoData.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
