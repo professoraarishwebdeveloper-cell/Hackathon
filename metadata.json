@@ -1,0 +1,6 @@
+{
+  "name": "HackCrew",
+  "description": "A colourful collaborative workspace for a 6-person hackathon team to sync live events, vote, research with AI, chat, track tasks, and ship together.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

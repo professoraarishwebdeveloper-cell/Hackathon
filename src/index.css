@@ -1,0 +1,736 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  /* Light: Warm Alabaster & Signal Terracotta (all text/accent pairs >= 4.8:1 WCAG AA) */
+  --bg: #F8F6F2;
+  --surface: #FFFFFF;
+  --surface-elevated: #F1EDE7;
+  --ink: #161618;
+  --muted: #5C5A55;
+  --line: #E2DDD4;
+  --accent-1: #C2410C;
+  --accent-2: #B02E3F;
+  --teal: #0F6E66;
+  --urgent: #B91C1C;
+  --shadow-subtle: 0 2px 8px rgba(0, 0, 0, 0.05);
+
+  /* Compatibility aliases derived strictly from core tokens for untouched tabs */
+  --surface-subtle: var(--surface-elevated);
+  --ink-muted: var(--muted);
+  --ink-faint: var(--muted);
+  --border: var(--line);
+  --border-strong: var(--muted);
+  --accent-a: var(--accent-1);
+  --accent-b: var(--accent-2);
+  --accent-solid: var(--accent-1);
+  --accent-soft: color-mix(in srgb, var(--accent-1) 10%, transparent);
+  --teal-bright: var(--teal);
+  --teal-soft: color-mix(in srgb, var(--teal) 10%, transparent);
+  --selected: var(--teal);
+  --selected-soft: color-mix(in srgb, var(--teal) 10%, transparent);
+  --urgent-soft: color-mix(in srgb, var(--urgent) 10%, transparent);
+  --warn: var(--accent-1);
+  --warn-soft: color-mix(in srgb, var(--accent-1) 10%, transparent);
+  --online: var(--teal);
+  --busy: var(--urgent);
+  --offline: var(--muted);
+  --ticket-shadow: var(--shadow-subtle);
+}
+
+.dark {
+  /* Dark (default): neutral charcoal + tangerine accent */
+  --bg: #111214;
+  --surface: #1A1B1F;
+  --surface-elevated: #222328;
+  --ink: #F3F1EE;
+  --muted: #A1A1AA;
+  --line: #2A2B30;
+  --accent-1: #F0805A;
+  --accent-2: #F0805A;
+  --teal: #5BB8AE;
+  --urgent: #F27474;
+  --shadow-subtle: none;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg);
+    color: var(--ink);
+    font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: 'Bricolage Grotesque', ui-sans-serif, system-ui, sans-serif;
+  }
+
+  .dark body {
+    letter-spacing: 0.01em;
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    outline-color: var(--accent-1);
+  }
+}
+
+/* Primary accent buttons: solid ember with dark #111214 ink in dark mode; Signal Terracotta gradient with #FFFFFF ink in light mode (both >= 5.18:1) */
+.accent-btn {
+  background-image: linear-gradient(135deg, var(--accent-1), var(--accent-2));
+  color: var(--surface);
+  transition: filter 150ms ease;
+}
+
+.dark .accent-btn {
+  background-image: none;
+  background-color: var(--accent-1);
+  color: var(--bg);
+}
+
+.accent-btn:hover {
+  filter: brightness(1.06);
+}
+
+.accent-btn:active {
+  filter: brightness(0.98);
+}
+
+.accent-bar {
+  background-image: linear-gradient(180deg, var(--accent-1), var(--accent-2));
+}
+
+.accent-underline {
+  background-image: linear-gradient(90deg, var(--accent-1), var(--accent-2));
+}
+
+.dark .accent-underline {
+  background-image: none;
+  background-color: var(--accent-1);
+}
+
+.accent-badge {
+  background-image: linear-gradient(135deg, var(--accent-1), var(--accent-2));
+  color: var(--surface);
+}
+
+.dark .accent-badge {
+  background-image: none;
+  background-color: var(--accent-1);
+  color: var(--bg);
+}
+
+/* Compatibility alias for untouched tabs */
+.accent-gradient {
+  background-image: linear-gradient(135deg, var(--accent-1), var(--accent-2));
+}
+
+.dark .accent-gradient {
+  background-image: none;
+  background-color: var(--accent-1);
+}
+
+/* Gentle fade-in and rise on login page load */
+@keyframes hcFadeRise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.hc-fade-rise {
+  animation: hcFadeRise 400ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Ticket geometry */
+.hc-ticket {
+  position: relative;
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-subtle);
+  transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+
+.hc-ticket:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--muted) 55%, var(--line));
+}
+
+.dark .hc-ticket:hover {
+  background-color: var(--surface-elevated);
+}
+
+.hc-notch-top,
+.hc-notch-bottom {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background-color: var(--bg);
+  border: 1px solid var(--line);
+  pointer-events: none;
+  z-index: 2;
+  right: 180px;
+  transform: translateX(50%);
+}
+
+.hc-notch-top {
+  top: -9px;
+}
+
+.hc-notch-bottom {
+  bottom: -9px;
+}
+
+.hc-perf {
+  border-left: 1px dashed var(--line);
+}
+
+@media (max-width: 767px) {
+  .hc-perf {
+    border-left: none;
+    border-top: 1px dashed var(--line);
+  }
+}
+
+/* Subtle loading skeleton */
+@keyframes hcPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.skeleton-pulse {
+  background-color: var(--line);
+  animation: hcPulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hc-fade-rise {
+    animation: none;
+  }
+  .hc-ticket,
+  .hc-ticket:hover,
+  .accent-btn {
+    transition: none;
+    transform: none;
+  }
+  .skeleton-pulse {
+    animation: none;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* ===== /login-motion scoped styles (isolated from classic login) ===== */
+.lm-root {
+  --lm-bg: #FFF6EC;
+  --lm-surface: #FFFFFF;
+  --lm-ink: #1B1A1F;
+  --lm-muted: #6B6670;
+  --lm-line: #EADFD3;
+  --lm-accent: #FF7A3D;
+  --lm-accent-2: #FF5C6C;
+  --lm-accent-hover: #E0654A;
+  --lm-btn-ink: #1B1A1F;
+  --lm-blob-1: rgba(255, 122, 61, 0.28);
+  --lm-blob-2: rgba(255, 92, 108, 0.22);
+  --lm-spot: rgba(255, 122, 61, 0.14);
+  --lm-amber: #D97706;
+  background-color: var(--lm-bg);
+  color: var(--lm-ink);
+  transition: background-color 320ms ease, color 320ms ease;
+}
+
+.dark .lm-root {
+  --lm-bg: #111214;
+  --lm-surface: #1A1B1F;
+  --lm-ink: #F3F1EE;
+  --lm-muted: #A1A1AA;
+  --lm-line: #2A2B30;
+  --lm-accent: #F0805A;
+  --lm-accent-2: #F0805A;
+  --lm-accent-hover: #E0654A;
+  --lm-btn-ink: #111214;
+  --lm-blob-1: rgba(240, 128, 90, 0.22);
+  --lm-blob-2: rgba(245, 158, 11, 0.13);
+  --lm-spot: rgba(240, 128, 90, 0.12);
+  --lm-amber: #F59E0B;
+}
+
+.lm-btn-primary {
+  background-image: linear-gradient(135deg, var(--lm-accent), var(--lm-accent-2));
+  color: var(--lm-btn-ink);
+  transition: background-color 150ms ease, filter 150ms ease;
+}
+
+.dark .lm-btn-primary {
+  background-image: none;
+  background-color: var(--lm-accent);
+  color: var(--lm-btn-ink);
+}
+
+.dark .lm-btn-primary:hover {
+  background-color: var(--lm-accent-hover);
+}
+
+.lm-btn-primary:hover {
+  filter: brightness(1.03);
+}
+
+.lm-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+  opacity: 0.04;
+}
+
+@keyframes lmBlobA {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(8vw, 6vh, 0) scale(1.08);
+  }
+  66% {
+    transform: translate3d(-4vw, 10vh, 0) scale(0.95);
+  }
+}
+
+@keyframes lmBlobB {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  40% {
+    transform: translate3d(-9vw, -7vh, 0) scale(1.06);
+  }
+  75% {
+    transform: translate3d(5vw, -3vh, 0) scale(0.96);
+  }
+}
+
+.lm-blob-1 {
+  animation: lmBlobA 26s ease-in-out infinite;
+}
+
+.lm-blob-2 {
+  animation: lmBlobB 30s ease-in-out infinite;
+}
+
+@keyframes lmTicketDrift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(var(--t-rot, -6deg));
+  }
+  50% {
+    transform: translate3d(var(--t-dx, 14px), var(--t-dy, -18px), 0) rotate(calc(var(--t-rot, -6deg) + 4deg));
+  }
+}
+
+.lm-ticket-float {
+  animation: lmTicketDrift var(--t-dur, 24s) ease-in-out infinite;
+}
+
+@keyframes lmMarquee {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.lm-marquee-track {
+  animation: lmMarquee 24s linear infinite;
+}
+
+@keyframes lmPulseDot {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 0.72;
+  }
+}
+
+.lm-pulse-dot {
+  animation: lmPulseDot 2s ease-in-out infinite;
+}
+
+@keyframes lmPulseRing {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.lm-pulse-ring {
+  animation: lmPulseRing 1.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes lmShimmer {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  100% {
+    transform: translate3d(180%, 0, 0);
+  }
+}
+
+.lm-shimmer-bar {
+  animation: lmShimmer 2.8s ease-in-out infinite;
+}
+
+@keyframes lmSweep {
+  from {
+    transform: translate3d(-130%, 0, 0) skewX(-20deg);
+  }
+  to {
+    transform: translate3d(260%, 0, 0) skewX(-20deg);
+  }
+}
+
+.lm-btn-primary:hover .lm-btn-sweep {
+  animation: lmSweep 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes lmRipple {
+  from {
+    transform: translate(-50%, -50%) scale(0);
+    opacity: 0.4;
+  }
+  to {
+    transform: translate(-50%, -50%) scale(3.5);
+    opacity: 0;
+  }
+}
+
+.lm-ripple {
+  animation: lmRipple 480ms ease-out forwards;
+}
+
+@keyframes lmCaret {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.lm-caret {
+  animation: lmCaret 750ms steps(1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lm-blob-1,
+  .lm-blob-2,
+  .lm-ticket-float,
+  .lm-marquee-track,
+  .lm-pulse-dot,
+  .lm-pulse-ring,
+  .lm-shimmer-bar,
+  .lm-btn-primary:hover .lm-btn-sweep,
+  .lm-ripple,
+  .lm-caret,
+  .lm-aurora,
+  .lm-border-spin,
+  .lm-scanline,
+  .lm-orbit-dot {
+    animation: none !important;
+  }
+  .lm-root {
+    transition: none;
+  }
+}
+
+/* Official motion polish additions */
+@keyframes lmAuroraSpin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.lm-aurora {
+  animation: lmAuroraSpin 38s linear infinite;
+}
+
+@keyframes lmBorderSpin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.lm-border-spin {
+  animation: lmBorderSpin 9s linear infinite;
+}
+
+@keyframes lmOrbit {
+  from {
+    transform: rotate(0deg) translateX(9px) rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg) translateX(9px) rotate(-360deg);
+  }
+}
+
+.lm-orbit-dot {
+  animation: lmOrbit 4.2s linear infinite;
+}
+
+@keyframes lmScanline {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.35;
+  }
+  80% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translateY(500%);
+    opacity: 0;
+  }
+}
+
+.lm-scanline {
+  animation: lmScanline 7s ease-in-out infinite;
+}
+
+@keyframes hcTicketIn {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.hc-ticket-enter {
+  animation: hcTicketIn 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Extra rich ambient effects for LoginMotion (no cursor circle!) */
+.lm-grid-bg {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--lm-line) 55%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--lm-line) 55%, transparent) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse 75% 65% at 50% 50%, #000 18%, transparent 78%);
+  -webkit-mask-image: radial-gradient(ellipse 75% 65% at 50% 50%, #000 18%, transparent 78%);
+}
+
+@keyframes lmGridDrift {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(56px, 56px, 0);
+  }
+}
+
+.lm-grid-drift {
+  animation: lmGridDrift 28s linear infinite;
+}
+
+@keyframes lmComet {
+  0% {
+    transform: translate3d(-20vw, -10vh, 0) rotate(24deg);
+    opacity: 0;
+  }
+  6% {
+    opacity: 0.75;
+  }
+  26% {
+    transform: translate3d(125vw, 56vh, 0) rotate(24deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(125vw, 56vh, 0) rotate(24deg);
+    opacity: 0;
+  }
+}
+
+.lm-comet-1 {
+  animation: lmComet 9s ease-in infinite;
+}
+
+.lm-comet-2 {
+  animation: lmComet 13s ease-in 4.5s infinite;
+}
+
+.lm-comet-3 {
+  animation: lmComet 16s ease-in 8.2s infinite;
+}
+
+@keyframes lmHeaderGlider {
+  0% {
+    transform: translate3d(-40%, 0, 0);
+    opacity: 0;
+  }
+  20%, 80% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(340%, 0, 0);
+    opacity: 0;
+  }
+}
+
+.lm-header-glider {
+  animation: lmHeaderGlider 6.5s ease-in-out infinite;
+}
+
+@keyframes lmEqBar {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.lm-eq-1 { animation: lmEqBar 1.1s ease-in-out infinite; }
+.lm-eq-2 { animation: lmEqBar 0.85s ease-in-out 0.15s infinite; }
+.lm-eq-3 { animation: lmEqBar 1.25s ease-in-out 0.3s infinite; }
+.lm-eq-4 { animation: lmEqBar 0.95s ease-in-out 0.45s infinite; }
+
+@keyframes lmClickSpark {
+  from {
+    transform: translate(-50%, -50%) rotate(var(--s-ang)) translateX(0px) scale(1);
+    opacity: 0.95;
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(var(--s-ang)) translateX(46px) scale(0.15);
+    opacity: 0;
+  }
+}
+
+.lm-click-spark {
+  animation: lmClickSpark 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lm-grid-drift,
+  .lm-comet-1,
+  .lm-comet-2,
+  .lm-comet-3,
+  .lm-header-glider,
+  .lm-eq-1,
+  .lm-eq-2,
+  .lm-eq-3,
+  .lm-eq-4,
+  .lm-click-spark,
+  .hc-gold-shimmer {
+    animation: none !important;
+  }
+}
+
+/* Global layered glassmorphism, soft shadows & mystery utilities */
+.hc-app-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--line) 48%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--line) 48%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(ellipse 80% 70% at 50% 25%, #000 10%, transparent 80%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 25%, #000 10%, transparent 80%);
+}
+
+.hc-glass {
+  background-color: color-mix(in srgb, var(--surface) 78%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.08);
+}
+
+.dark .hc-glass {
+  background-color: color-mix(in srgb, var(--surface) 74%, transparent);
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.hc-header-glass {
+  background-color: color-mix(in srgb, var(--bg) 78%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+@keyframes hcGoldShimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.hc-gold-shimmer {
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45), 0 8px 32px rgba(245, 158, 11, 0.22) !important;
+  background-image: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--surface) 92%, transparent),
+    rgba(245, 158, 11, 0.14),
+    color-mix(in srgb, var(--surface) 92%, transparent)
+  );
+  background-size: 220% 220%;
+  animation: hcGoldShimmer 4s ease-in-out infinite;
+}
+
+.hc-overdrive .hc-ticket,
+.hc-overdrive .hc-glass {
+  box-shadow: 0 0 28px color-mix(in srgb, var(--accent-1) 18%, transparent), 0 12px 36px rgba(0, 0, 0, 0.26) !important;
+  border-color: color-mix(in srgb, var(--accent-1) 36%, var(--line)) !important;
+}
+
+@keyframes hcBellWiggle {
+  0%, 100% { transform: rotate(0deg); }
+  20% { transform: rotate(-14deg); }
+  40% { transform: rotate(12deg); }
+  60% { transform: rotate(-8deg); }
+  80% { transform: rotate(6deg); }
+}
+
+.hc-bell-hover:hover .hc-bell-icon {
+  animation: hcBellWiggle 480ms ease-in-out;
+}
