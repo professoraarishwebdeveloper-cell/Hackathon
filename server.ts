@@ -6,16 +6,19 @@ import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import {
-  db,
+  dbAll,
+  dbGet,
+  dbRun,
+  dbTransaction,
   initSchema,
+  isRemoteDb,
   getConfig,
   setConfig,
   getJsonConfig,
   hashToken,
   logActivity,
   pushNotification,
-  isMajorHackathon,
-} from './server/db.ts';
+} from './server/db';
 import {
   clearModelCaches,
   fetchAllModels,
@@ -33,17 +36,15 @@ import {
   testSlotConnection,
   type ChatMode,
   type SlotId,
-} from './server/ai.ts';
+} from './server/ai';
 import {
   getFeedSourcesInfo,
   isSafeHttpUrl,
   runHackathonSync,
   startSyncScheduler,
   type SyncSourceDiagnostic,
-} from './server/sync.ts';
-import { loadDemoData, unloadDemoData } from './server/demoData.ts';
-
-initSchema();
+} from './server/sync';
+import { loadDemoData, unloadDemoData } from './server/demoData';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -54,6 +55,38 @@ const VOTE_SELECT_THRESHOLD = 4;
 
 // Signing secret read from env with safe in-memory fallback (never logged or returned)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+// Forward rejected promises from async Express 4 route handlers to the error handler
+for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+  const original = app[method].bind(app);
+  app[method] = ((pathArg: unknown, ...handlers: unknown[]) => {
+    const wrapped = handlers.map((h) => {
+      if (typeof h !== 'function' || h.length >= 4) return h;
+      return (req: Request, res: Response, next: NextFunction) => {
+        try {
+          const result = (h as (...args: unknown[]) => unknown)(req, res, next);
+          if (result && typeof (result as Promise<unknown>).then === 'function') {
+            (result as Promise<unknown>).catch(next);
+          }
+        } catch (err) {
+          next(err);
+        }
+      };
+    });
+    return (original as (...args: unknown[]) => unknown)(pathArg, ...wrapped);
+  }) as typeof app[typeof method];
+}
+
+let initPromise: Promise<void> | null = null;
+async function ensureInitialized(): Promise<void> {
+  if (!initPromise) {
+    initPromise = initSchema().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  await initPromise;
+}
 
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
@@ -94,19 +127,63 @@ function rateLimitAuth(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-// Public health endpoint for container/hosting readiness checks
-app.get('/api/health', (_req: Request, res: Response) => {
+// Ensure DB schema is initialized before any API route handles traffic (important on serverless cold starts)
+app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    db.prepare('SELECT 1').get();
+    await ensureInitialized();
+    next();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Database initialization failed.';
+    console.error('[DB init error]', msg);
+    res.status(503).json({
+      error: process.env.VERCEL && !isRemoteDb
+        ? 'Database is not configured for Vercel yet. Add TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, and SESSION_SECRET in Vercel Environment Variables and redeploy.'
+        : 'Database is temporarily unavailable.',
+    });
+  }
+});
+
+// Public health endpoint for container/hosting readiness checks
+app.get('/api/health', async (_req: Request, res: Response) => {
+  try {
+    await dbGet('SELECT 1');
     res.json({
       ok: true,
       db: 'ok',
-      syncStatus: getConfig('last_sync_status', 'idle'),
+      dbMode: isRemoteDb ? 'libsql' : 'sqlite',
+      syncStatus: await getConfig('last_sync_status', 'idle'),
       uptimeSeconds: Math.round(process.uptime()),
     });
   } catch {
-    res.status(503).json({ ok: false, db: 'error' });
+    res.status(503).json({ ok: false, db: 'error', dbMode: isRemoteDb ? 'libsql' : 'sqlite' });
   }
+});
+
+// Scheduled cron sync endpoint (for Vercel Cron Jobs using CRON_SECRET, or authenticated Admin)
+app.get('/api/cron/sync', async (req: AuthedRequest, res: Response) => {
+  const expectedSecret = (process.env.CRON_SECRET || '').trim();
+  const authHeader = String(req.headers.authorization || '');
+  let authorizedBySecret = false;
+
+  if (expectedSecret && authHeader.startsWith('Bearer ')) {
+    const provided = authHeader.slice(7).trim();
+    const a = Buffer.from(provided);
+    const b = Buffer.from(expectedSecret);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      authorizedBySecret = true;
+    }
+  }
+
+  if (!authorizedBySecret) {
+    const user = await loadSessionUser(req);
+    if (!user || user.is_admin !== 1) {
+      res.status(401).json({ error: 'Unauthorized cron request.' });
+      return;
+    }
+  }
+
+  const summary = await runHackathonSync();
+  res.json({ ok: true, ...summary });
 });
 
 interface UserRow {
@@ -190,31 +267,27 @@ function clearSessionCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function createSessionToken(userId: number): string {
+async function createSessionToken(userId: number): Promise<string> {
   const raw = crypto.randomBytes(32).toString('hex');
   const hmac = crypto.createHmac('sha256', SESSION_SECRET).update(raw).digest('hex');
   const combined = `${raw}.${hmac}`;
   const tokenHash = hashToken(combined);
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
-  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(tokenHash, userId, expiresAt);
+  await dbRun('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)', [tokenHash, userId, expiresAt]);
   return combined;
 }
 
-function loadSessionUser(req: AuthedRequest): UserRow | null {
+async function loadSessionUser(req: AuthedRequest): Promise<UserRow | null> {
   const token = req.cookies?.[SESSION_COOKIE];
   if (!token || typeof token !== 'string') return null;
   const tokenHash = hashToken(token);
-  const session = db
-    .prepare(
-      `SELECT s.user_id, s.expires_at, u.* FROM sessions s
+  const session = await dbGet(`SELECT s.user_id, s.expires_at, u.* FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as (UserRow & { expires_at: string }) | undefined;
+       WHERE s.token_hash = ?`, [tokenHash]) as (UserRow & { expires_at: string }) | undefined;
 
   if (!session) return null;
   if (new Date(session.expires_at).getTime() < Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    await dbRun('DELETE FROM sessions WHERE token_hash = ?', [tokenHash]);
     return null;
   }
   req.sessionTokenHash = tokenHash;
@@ -244,14 +317,18 @@ function checkCsrf(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const user = loadSessionUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Please sign in to continue.' });
-    return;
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const user = await loadSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in to continue.' });
+      return;
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    next(err);
   }
-  req.user = user;
-  next();
 }
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -295,8 +372,8 @@ function escapeIcs(str: string): string {
     .replace(/\n/g, '\\n');
 }
 
-function getTimerState(name: string) {
-  const row = db.prepare('SELECT * FROM timers WHERE name = ?').get(name) as {
+async function getTimerState(name: string) {
+  const row = await dbGet('SELECT * FROM timers WHERE name = ?', [name]) as {
     name: string;
     duration_seconds: number;
     remaining_seconds: number;
@@ -311,7 +388,7 @@ function getTimerState(name: string) {
     if (left <= 0) {
       remaining = 0;
       isRunning = false;
-      db.prepare('UPDATE timers SET is_running = 0, remaining_seconds = 0, ends_at = NULL WHERE name = ?').run(name);
+      await dbRun('UPDATE timers SET is_running = 0, remaining_seconds = 0, ends_at = NULL WHERE name = ?', [name]);
     } else {
       remaining = left;
     }
@@ -326,16 +403,12 @@ function getTimerState(name: string) {
   };
 }
 
-function generateDeadlineNotifications(userId: number): void {
+async function generateDeadlineNotifications(userId: number): Promise<void> {
   const nowMs = Date.now();
-  const rows = db
-    .prepare(
-      `SELECT h.id, h.name, h.submission_deadline, h.manual_selected,
+  const rows = await dbAll(`SELECT h.id, h.name, h.submission_deadline, h.manual_selected,
               (SELECT COUNT(*) FROM hackathon_votes v WHERE v.hackathon_id = h.id) as vote_count
        FROM hackathons h
-       WHERE h.is_closed = 0 AND h.submission_deadline IS NOT NULL`
-    )
-    .all() as Array<{
+       WHERE h.is_closed = 0 AND h.submission_deadline IS NOT NULL`) as Array<{
     id: number;
     name: string;
     submission_deadline: string;
@@ -351,7 +424,7 @@ function generateDeadlineNotifications(userId: number): void {
     const hoursLeft = (dlMs - nowMs) / (1000 * 60 * 60);
     if (hoursLeft > 0 && hoursLeft <= 48) {
       const bucket = hoursLeft <= 24 ? '24h' : '48h';
-      pushNotification(
+      await pushNotification(
         userId,
         'deadline',
         `${h.name} closes in under ${bucket === '24h' ? '24' : '48'} hours`,
@@ -363,8 +436,8 @@ function generateDeadlineNotifications(userId: number): void {
   }
 }
 
-function serializeHackathons(currentUserId: number) {
-  const rows = db.prepare('SELECT * FROM hackathons ORDER BY id DESC').all() as Array<{
+async function serializeHackathons(currentUserId: number) {
+  const rows = await dbAll('SELECT * FROM hackathons ORDER BY id DESC') as Array<{
     id: number;
     canonical_url: string;
     official_url: string;
@@ -394,13 +467,9 @@ function serializeHackathons(currentUserId: number) {
     created_at: string;
   }>;
 
-  const votes = db
-    .prepare(
-      `SELECT v.hackathon_id, u.id as user_id, u.display_name, u.role
+  const votes = await dbAll(`SELECT v.hackathon_id, u.id as user_id, u.display_name, u.role
        FROM hackathon_votes v
-       JOIN users u ON u.id = v.user_id`
-    )
-    .all() as Array<{ hackathon_id: number; user_id: number; display_name: string; role: string }>;
+       JOIN users u ON u.id = v.user_id`) as Array<{ hackathon_id: number; user_id: number; display_name: string; role: string }>;
 
   const votesByHack = new Map<number, Array<{ id: number; displayName: string; role: string }>>();
   for (const v of votes) {
@@ -409,9 +478,7 @@ function serializeHackathons(currentUserId: number) {
     votesByHack.set(v.hackathon_id, arr);
   }
 
-  const userTags = db
-    .prepare(`SELECT hackathon_id, tag FROM hackathon_tags WHERE moderation_status = 'approved'`)
-    .all() as Array<{ hackathon_id: number; tag: string }>;
+  const userTags = await dbAll(`SELECT hackathon_id, tag FROM hackathon_tags WHERE moderation_status = 'approved'`) as Array<{ hackathon_id: number; tag: string }>;
 
   const tagsByHack = new Map<number, string[]>();
   for (const t of userTags) {
@@ -421,8 +488,13 @@ function serializeHackathons(currentUserId: number) {
   }
 
   const usersById = new Map<number, string>();
-  const allUsers = db.prepare('SELECT id, display_name FROM users').all() as Array<{ id: number; display_name: string }>;
+  const allUsers = await dbAll('SELECT id, display_name FROM users') as Array<{ id: number; display_name: string }>;
   for (const u of allUsers) usersById.set(u.id, u.display_name);
+
+  const prizeThreshold = Number(await getConfig('prize_threshold', '10000')) || 10000;
+  const majorOrganisers = (await getJsonConfig<string[]>('major_organisers', ['Major League Hacking', 'MLH']))
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
 
   const nowMs = Date.now();
   return rows.map((h) => {
@@ -437,7 +509,14 @@ function serializeHackathons(currentUserId: number) {
     const voters = votesByHack.get(h.id) || [];
     const hasVoted = voters.some((v) => v.id === currentUserId);
     const isSelected = h.manual_selected === 1 || voters.length >= VOTE_SELECT_THRESHOLD;
-    const isMajor = isMajorHackathon(h.organiser, h.prize_amount, h.is_major_override);
+    const orgLower = h.organiser.toLowerCase();
+    const isMajor =
+      h.is_major_override === 1
+        ? true
+        : h.is_major_override === 0
+          ? false
+          : (h.prize_amount !== null && h.prize_amount >= prizeThreshold) ||
+            majorOrganisers.some((entry) => orgLower.includes(entry));
     const dlMs = h.submission_deadline ? new Date(h.submission_deadline).getTime() : null;
     const deadlinePassed = dlMs !== null && !Number.isNaN(dlMs) && dlMs < nowMs;
     const isClosed = h.is_closed === 1 || deadlinePassed;
@@ -482,25 +561,25 @@ function serializeHackathons(currentUserId: number) {
 app.use('/api', checkCsrf);
 
 // ---------- Auth Routes ----------
-app.get('/api/auth/status', (req: AuthedRequest, res: Response) => {
-  const users = db.prepare('SELECT id, display_name, role FROM users ORDER BY id ASC').all() as Array<{
+app.get('/api/auth/status', async (req: AuthedRequest, res: Response) => {
+  const users = await dbAll('SELECT id, display_name, role FROM users ORDER BY id ASC') as Array<{
     id: number;
     display_name: string;
     role: string;
   }>;
-  const user = loadSessionUser(req);
+  const user = await loadSessionUser(req);
   res.json({
     memberCount: users.length,
     maxMembers: MAX_TEAM_SIZE,
     isFull: users.length >= MAX_TEAM_SIZE,
     members: users.map((u) => ({ id: u.id, displayName: u.display_name, role: u.role })),
     user: user ? sanitizeUser(user) : null,
-    lastSyncAt: getConfig('last_good_sync_at', '') || getConfig('last_sync_at', '') || null,
-    nextSyncAt: getConfig('next_sync_at', '') || null,
+    lastSyncAt: await getConfig('last_good_sync_at', '') || await getConfig('last_sync_at', '') || null,
+    nextSyncAt: await getConfig('next_sync_at', '') || null,
   });
 });
 
-app.post('/api/auth/signup', rateLimitAuth, (req: Request, res: Response) => {
+app.post('/api/auth/signup', rateLimitAuth, async (req: Request, res: Response) => {
   const displayName = String(req.body?.displayName || '').trim();
   const password = String(req.body?.password || '');
   const role = String(req.body?.role || '').trim();
@@ -521,38 +600,34 @@ app.post('/api/auth/signup', rateLimitAuth, (req: Request, res: Response) => {
   const passwordHash = bcrypt.hashSync(password, 10);
 
   try {
-    const createAccount = db.transaction(() => {
-      const countRow = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
+    const created = await dbTransaction(async (tx) => {
+      const countRow = (await tx.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users')) || { cnt: 0 };
       if (countRow.cnt >= MAX_TEAM_SIZE) {
-        const members = db.prepare('SELECT display_name FROM users ORDER BY id ASC').all() as Array<{
-          display_name: string;
-        }>;
+        const members = await tx.all<{ display_name: string }>('SELECT display_name FROM users ORDER BY id ASC');
         throw Object.assign(new Error('TEAM_FULL'), {
           code: 'TEAM_FULL',
           members: members.map((m) => m.display_name),
         });
       }
 
-      const existing = db.prepare('SELECT id FROM users WHERE display_name = ? COLLATE NOCASE').get(displayName);
+      const existing = await tx.get('SELECT id FROM users WHERE display_name = ? COLLATE NOCASE', [displayName]);
       if (existing) {
         throw Object.assign(new Error('NAME_TAKEN'), { code: 'NAME_TAKEN' });
       }
 
       const isAdmin = countRow.cnt === 0 ? 1 : 0;
-      const result = db
-        .prepare(
-          `INSERT INTO users (display_name, password_hash, role, is_admin, status, last_seen_at) VALUES (?, ?, ?, ?, ?, datetime('now'))`
-        )
-        .run(displayName, passwordHash, role, isAdmin, 'free');
+      const result = await tx.run(
+        `INSERT INTO users (display_name, password_hash, role, is_admin, status, last_seen_at) VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+        [displayName, passwordHash, role, isAdmin, 'free']
+      );
 
-      return { id: Number(result.lastInsertRowid), isAdmin };
+      return { id: result.lastInsertRowid, isAdmin };
     });
 
-    const created = createAccount.immediate();
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(created.id) as UserRow;
-    const token = createSessionToken(user.id);
+    const user = await dbGet('SELECT * FROM users WHERE id = ?', [created.id]) as UserRow;
+    const token = await createSessionToken(user.id);
     setSessionCookie(req, res, token);
-    logActivity(user.display_name, `joined HackCrew as ${user.role}`, user.id);
+    await logActivity(user.display_name, `joined HackCrew as ${user.role}`, user.id);
 
     res.status(201).json({ user: sanitizeUser(user) });
   } catch (err: unknown) {
@@ -570,7 +645,7 @@ app.post('/api/auth/signup', rateLimitAuth, (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/auth/login', rateLimitAuth, (req: Request, res: Response) => {
+app.post('/api/auth/login', rateLimitAuth, async (req: Request, res: Response) => {
   const displayName = String(req.body?.displayName || '').trim();
   const password = String(req.body?.password || '');
 
@@ -579,51 +654,45 @@ app.post('/api/auth/login', rateLimitAuth, (req: Request, res: Response) => {
     return;
   }
 
-  const user = db
-    .prepare('SELECT * FROM users WHERE display_name = ? COLLATE NOCASE')
-    .get(displayName) as UserRow | undefined;
+  const user = await dbGet('SELECT * FROM users WHERE display_name = ? COLLATE NOCASE', [displayName]) as UserRow | undefined;
 
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
     res.status(401).json({ error: 'Incorrect display name or password.' });
     return;
   }
 
-  db.prepare(`UPDATE users SET last_seen_at = datetime('now'), status = CASE WHEN status = 'offline' THEN 'free' ELSE status END WHERE id = ?`).run(
-    user.id
-  );
-  const refreshed = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as UserRow;
-  const token = createSessionToken(user.id);
+  await dbRun(`UPDATE users SET last_seen_at = datetime('now'), status = CASE WHEN status = 'offline' THEN 'free' ELSE status END WHERE id = ?`, [user.id]);
+  const refreshed = await dbGet('SELECT * FROM users WHERE id = ?', [user.id]) as UserRow;
+  const token = await createSessionToken(user.id);
   setSessionCookie(req, res, token);
   res.json({ user: sanitizeUser(refreshed) });
 });
 
-app.post('/api/auth/logout', (req: AuthedRequest, res: Response) => {
-  const user = loadSessionUser(req);
+app.post('/api/auth/logout', async (req: AuthedRequest, res: Response) => {
+  const user = await loadSessionUser(req);
   if (req.sessionTokenHash) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(req.sessionTokenHash);
+    await dbRun('DELETE FROM sessions WHERE token_hash = ?', [req.sessionTokenHash]);
   }
   if (user) {
-    db.prepare(`UPDATE users SET status = 'offline' WHERE id = ?`).run(user.id);
+    await dbRun(`UPDATE users SET status = 'offline' WHERE id = ?`, [user.id]);
   }
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
+app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res: Response) => {
   res.json({ user: sanitizeUser(req.user!) });
 });
 
 // ---------- Heartbeat, Profile & Team ----------
-app.post('/api/heartbeat', requireAuth, (req: AuthedRequest, res: Response) => {
-  db.prepare(`UPDATE users SET last_seen_at = datetime('now') WHERE id = ?`).run(req.user!.id);
-  generateDeadlineNotifications(req.user!.id);
-  const unread = db
-    .prepare('SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0')
-    .get(req.user!.id) as { cnt: number };
+app.post('/api/heartbeat', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await dbRun(`UPDATE users SET last_seen_at = datetime('now') WHERE id = ?`, [req.user!.id]);
+  await generateDeadlineNotifications(req.user!.id);
+  const unread = await dbGet('SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0', [req.user!.id]) as { cnt: number };
   res.json({ ok: true, unreadNotifications: unread.cnt });
 });
 
-app.patch('/api/profile', requireAuth, (req: AuthedRequest, res: Response) => {
+app.patch('/api/profile', requireAuth, async (req: AuthedRequest, res: Response) => {
   const displayName = String(req.body?.displayName ?? req.user!.display_name).trim();
   const role = String(req.body?.role ?? req.user!.role).trim();
   const availability = String(req.body?.availability ?? req.user!.availability).trim().slice(0, 120);
@@ -656,24 +725,22 @@ app.patch('/api/profile', requireAuth, (req: AuthedRequest, res: Response) => {
   }
 
   try {
-    db.prepare(
-      `UPDATE users SET display_name = ?, role = ?, skills = ?, availability = ?, status = ? WHERE id = ?`
-    ).run(displayName, role, skillsJson, availability, status, req.user!.id);
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as UserRow;
+    await dbRun(`UPDATE users SET display_name = ?, role = ?, skills = ?, availability = ?, status = ? WHERE id = ?`, [displayName, role, skillsJson, availability, status, req.user!.id]);
+    const updated = await dbGet('SELECT * FROM users WHERE id = ?', [req.user!.id]) as UserRow;
     res.json({ user: sanitizeUser(updated) });
   } catch {
     res.status(409).json({ error: 'Display name is already used by another teammate.' });
   }
 });
 
-app.post('/api/profile/clear-stuck', requireAuth, (req: AuthedRequest, res: Response) => {
-  db.prepare(`UPDATE users SET is_stuck = 0, stuck_task_title = '' WHERE id = ?`).run(req.user!.id);
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as UserRow;
+app.post('/api/profile/clear-stuck', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await dbRun(`UPDATE users SET is_stuck = 0, stuck_task_title = '' WHERE id = ?`, [req.user!.id]);
+  const updated = await dbGet('SELECT * FROM users WHERE id = ?', [req.user!.id]) as UserRow;
   res.json({ user: sanitizeUser(updated) });
 });
 
-app.get('/api/team', requireAuth, (req: AuthedRequest, res: Response) => {
-  const users = db.prepare('SELECT * FROM users ORDER BY is_admin DESC, id ASC').all() as UserRow[];
+app.get('/api/team', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const users = await dbAll('SELECT * FROM users ORDER BY is_admin DESC, id ASC') as UserRow[];
   res.json({
     members: users.map(sanitizeUser),
     maxMembers: MAX_TEAM_SIZE,
@@ -681,26 +748,26 @@ app.get('/api/team', requireAuth, (req: AuthedRequest, res: Response) => {
 });
 
 // ---------- Hackathons & Voting ----------
-app.get('/api/hackathons', requireAuth, (req: AuthedRequest, res: Response) => {
-  const hackathons = serializeHackathons(req.user!.id);
+app.get('/api/hackathons', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const hackathons = await serializeHackathons(req.user!.id);
   const meta = {
-    demoMode: getConfig('demo_mode', 'false') === 'true',
-    lastSyncAt: getConfig('last_sync_at', ''),
-    lastGoodSyncAt: getConfig('last_good_sync_at', ''),
-    nextSyncAt: getConfig('next_sync_at', ''),
+    demoMode: await getConfig('demo_mode', 'false') === 'true',
+    lastSyncAt: await getConfig('last_sync_at', ''),
+    lastGoodSyncAt: await getConfig('last_good_sync_at', ''),
+    nextSyncAt: await getConfig('next_sync_at', ''),
     lastSyncSources: getJsonConfig<string[]>('last_sync_sources', []),
-    lastSyncStatus: getConfig('last_sync_status', 'idle'),
-    lastSyncSummary: getConfig('last_sync_summary', ''),
-    prizeThreshold: Number(getConfig('prize_threshold', '10000')) || 10000,
+    lastSyncStatus: await getConfig('last_sync_status', 'idle'),
+    lastSyncSummary: await getConfig('last_sync_summary', ''),
+    prizeThreshold: Number(await getConfig('prize_threshold', '10000')) || 10000,
     voteThreshold: VOTE_SELECT_THRESHOLD,
     maxMembers: MAX_TEAM_SIZE,
   };
   res.json({ hackathons, meta });
 });
 
-app.post('/api/hackathons/:id/vote', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/hackathons/:id/vote', requireAuth, async (req: AuthedRequest, res: Response) => {
   const hackId = Number(req.params.id);
-  const hack = db.prepare('SELECT * FROM hackathons WHERE id = ?').get(hackId) as
+  const hack = await dbGet('SELECT * FROM hackathons WHERE id = ?', [hackId]) as
     | { id: number; name: string; is_closed: number; manual_selected: number; selected_at: string | null; is_demo: number }
     | undefined;
 
@@ -713,49 +780,51 @@ app.post('/api/hackathons/:id/vote', requireAuth, (req: AuthedRequest, res: Resp
     return;
   }
 
-  const existing = db
-    .prepare('SELECT id FROM hackathon_votes WHERE hackathon_id = ? AND user_id = ?')
-    .get(hackId, req.user!.id);
+  const existing = await dbGet('SELECT id FROM hackathon_votes WHERE hackathon_id = ? AND user_id = ?', [hackId, req.user!.id]);
 
   let becameSelected = false;
   let voted = false;
 
-  const tx = db.transaction(() => {
-    const prevCount = (
-      db.prepare('SELECT COUNT(*) as cnt FROM hackathon_votes WHERE hackathon_id = ?').get(hackId) as { cnt: number }
-    ).cnt;
+  await dbTransaction(async (tx) => {
+    const prevCount = ((await tx.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM hackathon_votes WHERE hackathon_id = ?', [hackId])) || { cnt: 0 }).cnt;
     const wasSelected = hack.manual_selected === 1 || prevCount >= VOTE_SELECT_THRESHOLD;
 
     if (existing) {
-      db.prepare('DELETE FROM hackathon_votes WHERE hackathon_id = ? AND user_id = ?').run(hackId, req.user!.id);
+      await tx.run('DELETE FROM hackathon_votes WHERE hackathon_id = ? AND user_id = ?', [hackId, req.user!.id]);
       voted = false;
-      logActivity(req.user!.display_name, `removed their vote for '${hack.name}'`, req.user!.id, hackId, hack.is_demo);
+      await tx.run(
+        'INSERT INTO activity_log (user_id, actor_name, hackathon_id, message, is_demo) VALUES (?, ?, ?, ?, ?)',
+        [req.user!.id, req.user!.display_name, hackId, `removed their vote for '${hack.name}'`, hack.is_demo]
+      );
     } else {
-      db.prepare('INSERT INTO hackathon_votes (hackathon_id, user_id) VALUES (?, ?)').run(hackId, req.user!.id);
+      await tx.run('INSERT INTO hackathon_votes (hackathon_id, user_id) VALUES (?, ?)', [hackId, req.user!.id]);
       voted = true;
-      logActivity(req.user!.display_name, `voted for '${hack.name}'`, req.user!.id, hackId, hack.is_demo);
+      await tx.run(
+        'INSERT INTO activity_log (user_id, actor_name, hackathon_id, message, is_demo) VALUES (?, ?, ?, ?, ?)',
+        [req.user!.id, req.user!.display_name, hackId, `voted for '${hack.name}'`, hack.is_demo]
+      );
     }
 
-    const newCount = (
-      db.prepare('SELECT COUNT(*) as cnt FROM hackathon_votes WHERE hackathon_id = ?').get(hackId) as { cnt: number }
-    ).cnt;
+    const newCount = ((await tx.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM hackathon_votes WHERE hackathon_id = ?', [hackId])) || { cnt: 0 }).cnt;
 
     if (!wasSelected && newCount >= VOTE_SELECT_THRESHOLD) {
       becameSelected = true;
-      db.prepare(`UPDATE hackathons SET selected_at = datetime('now') WHERE id = ?`).run(hackId);
-      logActivity('HackCrew', `'${hack.name}' reached ${VOTE_SELECT_THRESHOLD} votes and is now Selected!`, req.user!.id, hackId, hack.is_demo);
+      await tx.run(`UPDATE hackathons SET selected_at = datetime('now') WHERE id = ?`, [hackId]);
+      await tx.run(
+        'INSERT INTO activity_log (user_id, actor_name, hackathon_id, message, is_demo) VALUES (?, ?, ?, ?, ?)',
+        [req.user!.id, 'HackCrew', hackId, `'${hack.name}' reached ${VOTE_SELECT_THRESHOLD} votes and is now Selected!`, hack.is_demo]
+      );
     }
   });
-  tx();
 
-  const updated = serializeHackathons(req.user!.id).find((h) => h.id === hackId);
+  const updated = (await serializeHackathons(req.user!.id)).find((h) => h.id === hackId);
   res.json({ hackathon: updated, voted, becameSelected });
 });
 
 app.post('/api/hackathons/:id/tags', requireAuth, async (req: AuthedRequest, res: Response) => {
   const hackId = Number(req.params.id);
   const tag = String(req.body?.tag || '').trim().slice(0, 28);
-  const hack = db.prepare('SELECT id, name FROM hackathons WHERE id = ?').get(hackId) as { id: number; name: string } | undefined;
+  const hack = await dbGet('SELECT id, name FROM hackathons WHERE id = ?', [hackId]) as { id: number; name: string } | undefined;
   if (!hack) {
     res.status(404).json({ error: 'Hackathon not found.' });
     return;
@@ -771,19 +840,17 @@ app.post('/api/hackathons/:id/tags', requireAuth, async (req: AuthedRequest, res
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO hackathon_tags (hackathon_id, user_id, tag, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)'
-  ).run(hackId, req.user!.id, tag, status, mod.reason);
+  await dbRun('INSERT INTO hackathon_tags (hackathon_id, user_id, tag, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)', [hackId, req.user!.id, tag, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `tagged '${hack.name}' with ${tag}`, req.user!.id, hackId);
+    await logActivity(req.user!.display_name, `tagged '${hack.name}' with ${tag}`, req.user!.id, hackId);
   }
   res.status(201).json({ moderation: mod, status });
 });
 
-app.get('/api/hackathons/:id/calendar.ics', requireAuth, (req: AuthedRequest, res: Response) => {
+app.get('/api/hackathons/:id/calendar.ics', requireAuth, async (req: AuthedRequest, res: Response) => {
   const hackId = Number(req.params.id);
-  const h = db.prepare('SELECT * FROM hackathons WHERE id = ?').get(hackId) as
+  const h = await dbGet('SELECT * FROM hackathons WHERE id = ?', [hackId]) as
     | { id: number; name: string; organiser: string; submission_deadline: string | null; official_url: string; location: string; summary: string }
     | undefined;
   if (!h || !h.submission_deadline) {
@@ -825,10 +892,8 @@ function normalizeChatMode(raw: unknown): ChatMode {
   return VALID_CHAT_MODES.includes(raw as ChatMode) ? (raw as ChatMode) : 'general';
 }
 
-function listUserThreads(userId: number) {
-  return db
-    .prepare(
-      `SELECT
+async function listUserThreads(userId: number) {
+  return await dbAll(`SELECT
          t.id,
          t.title,
          t.mode,
@@ -843,28 +908,20 @@ function listUserThreads(userId: number) {
        FROM ai_chat_threads t
        LEFT JOIN hackathons h ON h.id = t.hackathon_id
        WHERE t.user_id = ?
-       ORDER BY t.pinned DESC, datetime(t.updated_at) DESC, t.id DESC`
-    )
-    .all(userId);
+       ORDER BY t.pinned DESC, datetime(t.updated_at) DESC, t.id DESC`, [userId]);
 }
 
-function getThreadMessages(userId: number, threadId: number) {
-  return db
-    .prepare(
-      `SELECT id, thread_id as threadId, role, content, model_used as modelUsed, slot_used as slotUsed,
+async function getThreadMessages(userId: number, threadId: number) {
+  return await dbAll(`SELECT id, thread_id as threadId, role, content, model_used as modelUsed, slot_used as slotUsed,
               latency_ms as latencyMs, tokens_used as tokensUsed, created_at as createdAt
        FROM ai_chat_messages
        WHERE user_id = ? AND thread_id = ?
-       ORDER BY id ASC`
-    )
-    .all(userId, threadId);
+       ORDER BY id ASC`, [userId, threadId]);
 }
 
-function buildHackathonContext(hackathonId: number | null): string {
+async function buildHackathonContext(hackathonId: number | null): Promise<string> {
   if (!hackathonId) return '';
-  const h = db
-    .prepare('SELECT name, organiser, format, location, prize_text, submission_deadline, categories, summary FROM hackathons WHERE id = ?')
-    .get(hackathonId) as
+  const h = await dbGet('SELECT name, organiser, format, location, prize_text, submission_deadline, categories, summary FROM hackathons WHERE id = ?', [hackathonId]) as
     | {
         name: string;
         organiser: string;
@@ -896,13 +953,13 @@ function makeThreadTitle(prompt: string): string {
   return clean.slice(0, 44).trimEnd() + '…';
 }
 
-app.get('/api/chat', requireAuth, (req: AuthedRequest, res: Response) => {
-  const threads = listUserThreads(req.user!.id) as Array<{ id: number }>;
+app.get('/api/chat', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const threads = await listUserThreads(req.user!.id) as Array<{ id: number }>;
   const reqThreadId = Number(req.query.threadId || 0);
   const activeThreadId =
     threads.find((t) => t.id === reqThreadId)?.id || threads[0]?.id || null;
-  const messages = activeThreadId ? getThreadMessages(req.user!.id, activeThreadId) : [];
-  const aiStatus = getAiStatus();
+  const messages = activeThreadId ? await getThreadMessages(req.user!.id, activeThreadId) : [];
+  const aiStatus = await getAiStatus();
   res.json({
     threads,
     activeThreadId,
@@ -914,108 +971,90 @@ app.get('/api/chat', requireAuth, (req: AuthedRequest, res: Response) => {
     allowUserModelSelect: aiStatus.allowUserModelSelect,
     availableModels: aiStatus.availableModels,
     defaultTemperature: aiStatus.defaultTemperature,
-    hourlyUsed: getHourlyChatCount(req.user!.id),
+    hourlyUsed: await getHourlyChatCount(req.user!.id),
     hourlyLimit: aiStatus.hourlyLimit,
-    monthlyUsed: getMonthlyUsageCount(),
+    monthlyUsed: await getMonthlyUsageCount(),
     monthlyCap: aiStatus.monthlyCap,
   });
 });
 
-app.post('/api/chat/threads', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/chat/threads', requireAuth, async (req: AuthedRequest, res: Response) => {
   const title = String(req.body?.title || 'New chat').trim().slice(0, 80) || 'New chat';
   const mode = normalizeChatMode(req.body?.mode);
   const rawHackId = Number(req.body?.hackathonId || 0);
   const hackathonId =
-    rawHackId > 0 && db.prepare('SELECT id FROM hackathons WHERE id = ?').get(rawHackId) ? rawHackId : null;
+    rawHackId > 0 && await dbGet('SELECT id FROM hackathons WHERE id = ?', [rawHackId]) ? rawHackId : null;
   const preferredModel = String(req.body?.preferredModel || '').trim().slice(0, 140);
 
-  const info = db
-    .prepare(
-      `INSERT INTO ai_chat_threads (user_id, title, mode, hackathon_id, preferred_model)
-       VALUES (?, ?, ?, ?, ?)`
-    )
-    .run(req.user!.id, title, mode, hackathonId, preferredModel);
+  const info = await dbRun(`INSERT INTO ai_chat_threads (user_id, title, mode, hackathon_id, preferred_model)
+       VALUES (?, ?, ?, ?, ?)`, [req.user!.id, title, mode, hackathonId, preferredModel]);
   const threadId = Number(info.lastInsertRowid);
 
   res.status(201).json({
     threadId,
-    threads: listUserThreads(req.user!.id),
+    threads: await listUserThreads(req.user!.id),
     messages: [],
   });
 });
 
-app.patch('/api/chat/threads/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+app.patch('/api/chat/threads/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const threadId = Number(req.params.id);
   if (!Number.isInteger(threadId) || threadId <= 0) {
     res.status(400).json({ error: 'Invalid thread ID.' });
     return;
   }
-  const existing = db
-    .prepare('SELECT id FROM ai_chat_threads WHERE id = ? AND user_id = ?')
-    .get(threadId, req.user!.id);
+  const existing = await dbGet('SELECT id FROM ai_chat_threads WHERE id = ? AND user_id = ?', [threadId, req.user!.id]);
   if (!existing) {
     res.status(404).json({ error: 'Chat thread not found.' });
     return;
   }
 
   if (typeof req.body?.title === 'string' && req.body.title.trim()) {
-    db.prepare('UPDATE ai_chat_threads SET title = ? WHERE id = ? AND user_id = ?').run(
-      req.body.title.trim().slice(0, 80),
+    await dbRun('UPDATE ai_chat_threads SET title = ? WHERE id = ? AND user_id = ?', [req.body.title.trim().slice(0, 80),
       threadId,
-      req.user!.id
-    );
+      req.user!.id]);
   }
   if (typeof req.body?.mode === 'string') {
-    db.prepare('UPDATE ai_chat_threads SET mode = ? WHERE id = ? AND user_id = ?').run(
-      normalizeChatMode(req.body.mode),
+    await dbRun('UPDATE ai_chat_threads SET mode = ? WHERE id = ? AND user_id = ?', [normalizeChatMode(req.body.mode),
       threadId,
-      req.user!.id
-    );
+      req.user!.id]);
   }
   if (req.body?.hackathonId !== undefined) {
     const hId = Number(req.body.hackathonId || 0);
-    const validH = hId > 0 && db.prepare('SELECT id FROM hackathons WHERE id = ?').get(hId) ? hId : null;
-    db.prepare('UPDATE ai_chat_threads SET hackathon_id = ? WHERE id = ? AND user_id = ?').run(
-      validH,
+    const validH = hId > 0 && await dbGet('SELECT id FROM hackathons WHERE id = ?', [hId]) ? hId : null;
+    await dbRun('UPDATE ai_chat_threads SET hackathon_id = ? WHERE id = ? AND user_id = ?', [validH,
       threadId,
-      req.user!.id
-    );
+      req.user!.id]);
   }
   if (typeof req.body?.preferredModel === 'string') {
-    db.prepare('UPDATE ai_chat_threads SET preferred_model = ? WHERE id = ? AND user_id = ?').run(
-      req.body.preferredModel.trim().slice(0, 140),
+    await dbRun('UPDATE ai_chat_threads SET preferred_model = ? WHERE id = ? AND user_id = ?', [req.body.preferredModel.trim().slice(0, 140),
       threadId,
-      req.user!.id
-    );
+      req.user!.id]);
   }
   if (typeof req.body?.pinned === 'boolean') {
-    db.prepare('UPDATE ai_chat_threads SET pinned = ? WHERE id = ? AND user_id = ?').run(
-      req.body.pinned ? 1 : 0,
+    await dbRun('UPDATE ai_chat_threads SET pinned = ? WHERE id = ? AND user_id = ?', [req.body.pinned ? 1 : 0,
       threadId,
-      req.user!.id
-    );
+      req.user!.id]);
   }
 
-  res.json({ ok: true, threads: listUserThreads(req.user!.id) });
+  res.json({ ok: true, threads: await listUserThreads(req.user!.id) });
 });
 
-app.delete('/api/chat/threads/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+app.delete('/api/chat/threads/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const threadId = Number(req.params.id);
-  db.prepare('DELETE FROM ai_chat_threads WHERE id = ? AND user_id = ?').run(threadId, req.user!.id);
-  const threads = listUserThreads(req.user!.id) as Array<{ id: number }>;
+  await dbRun('DELETE FROM ai_chat_threads WHERE id = ? AND user_id = ?', [threadId, req.user!.id]);
+  const threads = await listUserThreads(req.user!.id) as Array<{ id: number }>;
   const nextActiveId = threads[0]?.id || null;
   res.json({
     ok: true,
     threads,
     activeThreadId: nextActiveId,
-    messages: nextActiveId ? getThreadMessages(req.user!.id, nextActiveId) : [],
+    messages: nextActiveId ? await getThreadMessages(req.user!.id, nextActiveId) : [],
   });
 });
 
 async function handleSendThreadMessage(req: AuthedRequest, res: Response, threadId: number, prompt: string) {
-  const thread = db
-    .prepare('SELECT id, title, mode, hackathon_id, preferred_model FROM ai_chat_threads WHERE id = ? AND user_id = ?')
-    .get(threadId, req.user!.id) as
+  const thread = await dbGet('SELECT id, title, mode, hackathon_id, preferred_model FROM ai_chat_threads WHERE id = ? AND user_id = ?', [threadId, req.user!.id]) as
     | { id: number; title: string; mode: string; hackathon_id: number | null; preferred_model: string }
     | undefined;
 
@@ -1035,15 +1074,13 @@ async function handleSendThreadMessage(req: AuthedRequest, res: Response, thread
       ? Number(req.body.temperature)
       : undefined;
 
-  const history = db
-    .prepare('SELECT role, content FROM ai_chat_messages WHERE user_id = ? AND thread_id = ? ORDER BY id ASC LIMIT 24')
-    .all(req.user!.id, threadId) as Array<{ role: 'user' | 'assistant'; content: string }>;
+  const history = await dbAll('SELECT role, content FROM ai_chat_messages WHERE user_id = ? AND thread_id = ? ORDER BY id ASC LIMIT 24', [req.user!.id, threadId]) as Array<{ role: 'user' | 'assistant'; content: string }>;
 
   const result = await runResearchChat(req.user!.id, prompt, history, {
     mode,
     modelSelection,
     temperature,
-    hackathonContext: buildHackathonContext(hackathonId),
+    hackathonContext: await buildHackathonContext(hackathonId),
   });
 
   if (result.error || !result.reply) {
@@ -1051,41 +1088,42 @@ async function handleSendThreadMessage(req: AuthedRequest, res: Response, thread
     return;
   }
 
-  const saveTx = db.transaction(() => {
-    db.prepare(`INSERT INTO ai_chat_messages (user_id, thread_id, role, content) VALUES (?, ?, 'user', ?)`).run(
+  await dbTransaction(async (tx) => {
+    await tx.run(`INSERT INTO ai_chat_messages (user_id, thread_id, role, content) VALUES (?, ?, 'user', ?)`, [
       req.user!.id,
       threadId,
-      prompt
-    );
-    db.prepare(
+      prompt,
+    ]);
+    await tx.run(
       `INSERT INTO ai_chat_messages (user_id, thread_id, role, content, model_used, slot_used, latency_ms, tokens_used)
-       VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)`
-    ).run(
-      req.user!.id,
-      threadId,
-      result.reply!,
-      result.modelUsed || '',
-      result.slotLabel || result.slotId || '',
-      result.latencyMs ?? null,
-      result.tokensUsed ?? null
+       VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)`,
+      [
+        req.user!.id,
+        threadId,
+        result.reply!,
+        result.modelUsed || '',
+        result.slotLabel || result.slotId || '',
+        result.latencyMs ?? null,
+        result.tokensUsed ?? null,
+      ]
     );
     const shouldRename = history.length === 0 && (thread.title === 'New chat' || !thread.title.trim());
-    db.prepare(
+    await tx.run(
       `UPDATE ai_chat_threads
        SET title = ?, mode = ?, preferred_model = ?, hackathon_id = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(shouldRename ? makeThreadTitle(prompt) : thread.title, mode, modelSelection, hackathonId, threadId);
+       WHERE id = ?`,
+      [shouldRename ? makeThreadTitle(prompt) : thread.title, mode, modelSelection, hackathonId, threadId]
+    );
   });
-  saveTx();
 
-  const aiStatus = getAiStatus();
+  const aiStatus = await getAiStatus();
   res.json({
     threadId,
-    threads: listUserThreads(req.user!.id),
-    messages: getThreadMessages(req.user!.id, threadId),
-    hourlyUsed: getHourlyChatCount(req.user!.id),
+    threads: await listUserThreads(req.user!.id),
+    messages: await getThreadMessages(req.user!.id, threadId),
+    hourlyUsed: await getHourlyChatCount(req.user!.id),
     hourlyLimit: aiStatus.hourlyLimit,
-    monthlyUsed: getMonthlyUsageCount(),
+    monthlyUsed: await getMonthlyUsageCount(),
     monthlyCap: aiStatus.monthlyCap,
   });
 }
@@ -1110,9 +1148,7 @@ app.post('/api/chat/threads/:id/messages', requireAuth, async (req: AuthedReques
 
 app.post('/api/chat/threads/:id/regenerate', requireAuth, async (req: AuthedRequest, res: Response) => {
   const threadId = Number(req.params.id);
-  const thread = db
-    .prepare('SELECT id, mode, hackathon_id, preferred_model FROM ai_chat_threads WHERE id = ? AND user_id = ?')
-    .get(threadId, req.user!.id) as
+  const thread = await dbGet('SELECT id, mode, hackathon_id, preferred_model FROM ai_chat_threads WHERE id = ? AND user_id = ?', [threadId, req.user!.id]) as
     | { id: number; mode: string; hackathon_id: number | null; preferred_model: string }
     | undefined;
   if (!thread) {
@@ -1120,9 +1156,7 @@ app.post('/api/chat/threads/:id/regenerate', requireAuth, async (req: AuthedRequ
     return;
   }
 
-  const allMsgs = db
-    .prepare('SELECT id, role, content FROM ai_chat_messages WHERE user_id = ? AND thread_id = ? ORDER BY id ASC')
-    .all(req.user!.id, threadId) as Array<{ id: number; role: 'user' | 'assistant'; content: string }>;
+  const allMsgs = await dbAll('SELECT id, role, content FROM ai_chat_messages WHERE user_id = ? AND thread_id = ? ORDER BY id ASC', [req.user!.id, threadId]) as Array<{ id: number; role: 'user' | 'assistant'; content: string }>;
 
   let lastUserIdx = -1;
   for (let i = allMsgs.length - 1; i >= 0; i--) {
@@ -1144,43 +1178,43 @@ app.post('/api/chat/threads/:id/regenerate', requireAuth, async (req: AuthedRequ
   const result = await runResearchChat(req.user!.id, prompt, priorHistory, {
     mode,
     modelSelection,
-    hackathonContext: buildHackathonContext(thread.hackathon_id),
+    hackathonContext: await buildHackathonContext(thread.hackathon_id),
   });
   if (result.error || !result.reply) {
     res.status(result.status || 500).json({ error: result.error || 'Regeneration failed.' });
     return;
   }
 
-  const tx = db.transaction(() => {
-    db.prepare('DELETE FROM ai_chat_messages WHERE user_id = ? AND thread_id = ? AND id > ?').run(
+  await dbTransaction(async (tx) => {
+    await tx.run('DELETE FROM ai_chat_messages WHERE user_id = ? AND thread_id = ? AND id > ?', [
       req.user!.id,
       threadId,
-      allMsgs[lastUserIdx].id
-    );
-    db.prepare(
+      allMsgs[lastUserIdx].id,
+    ]);
+    await tx.run(
       `INSERT INTO ai_chat_messages (user_id, thread_id, role, content, model_used, slot_used, latency_ms, tokens_used)
-       VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)`
-    ).run(
-      req.user!.id,
-      threadId,
-      result.reply!,
-      result.modelUsed || '',
-      result.slotLabel || result.slotId || '',
-      result.latencyMs ?? null,
-      result.tokensUsed ?? null
+       VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)`,
+      [
+        req.user!.id,
+        threadId,
+        result.reply!,
+        result.modelUsed || '',
+        result.slotLabel || result.slotId || '',
+        result.latencyMs ?? null,
+        result.tokensUsed ?? null,
+      ]
     );
-    db.prepare("UPDATE ai_chat_threads SET updated_at = datetime('now') WHERE id = ?").run(threadId);
+    await tx.run("UPDATE ai_chat_threads SET updated_at = datetime('now') WHERE id = ?", [threadId]);
   });
-  tx();
 
-  const aiStatus = getAiStatus();
+  const aiStatus = await getAiStatus();
   res.json({
     threadId,
-    threads: listUserThreads(req.user!.id),
-    messages: getThreadMessages(req.user!.id, threadId),
-    hourlyUsed: getHourlyChatCount(req.user!.id),
+    threads: await listUserThreads(req.user!.id),
+    messages: await getThreadMessages(req.user!.id, threadId),
+    hourlyUsed: await getHourlyChatCount(req.user!.id),
     hourlyLimit: aiStatus.hourlyLimit,
-    monthlyUsed: getMonthlyUsageCount(),
+    monthlyUsed: await getMonthlyUsageCount(),
     monthlyCap: aiStatus.monthlyCap,
   });
 });
@@ -1191,14 +1225,10 @@ app.post('/api/chat', requireAuth, async (req: AuthedRequest, res: Response) => 
     res.status(400).json({ error: 'Enter a research question.' });
     return;
   }
-  const latest = db
-    .prepare('SELECT id FROM ai_chat_threads WHERE user_id = ? ORDER BY datetime(updated_at) DESC, id DESC LIMIT 1')
-    .get(req.user!.id) as { id: number } | undefined;
+  const latest = await dbGet('SELECT id FROM ai_chat_threads WHERE user_id = ? ORDER BY datetime(updated_at) DESC, id DESC LIMIT 1', [req.user!.id]) as { id: number } | undefined;
   let threadId = latest?.id;
   if (!threadId) {
-    const info = db
-      .prepare("INSERT INTO ai_chat_threads (user_id, title, mode) VALUES (?, ?, 'general')")
-      .run(req.user!.id, makeThreadTitle(prompt));
+    const info = await dbRun("INSERT INTO ai_chat_threads (user_id, title, mode) VALUES (?, ?, 'general')", [req.user!.id, makeThreadTitle(prompt)]);
     threadId = Number(info.lastInsertRowid);
   }
   await handleSendThreadMessage(req, res, threadId, prompt);
@@ -1209,7 +1239,7 @@ app.post('/api/chat/save-to-note', requireAuth, async (req: AuthedRequest, res: 
   const content = String(req.body?.content || '').trim().slice(0, 2000);
   const rawHackId = Number(req.body?.hackathonId || 0);
   const hackathonId =
-    rawHackId > 0 && db.prepare('SELECT id FROM hackathons WHERE id = ?').get(rawHackId) ? rawHackId : null;
+    rawHackId > 0 && await dbGet('SELECT id FROM hackathons WHERE id = ?', [rawHackId]) ? rawHackId : null;
   if (!content) {
     res.status(400).json({ error: 'Nothing to save.' });
     return;
@@ -1220,12 +1250,10 @@ app.post('/api/chat/save-to-note', requireAuth, async (req: AuthedRequest, res: 
     return;
   }
   const modStatus = mod.decision === 'allow' ? 'approved' : mod.decision === 'flag' ? 'flagged' : 'pending';
-  db.prepare(
-    `INSERT INTO shared_notes (hackathon_id, user_id, title, content, link_url, moderation_status, moderation_reason)
-     VALUES (?, ?, ?, ?, '', ?, ?)`
-  ).run(hackathonId, req.user!.id, title, content, modStatus, mod.reason);
+  await dbRun(`INSERT INTO shared_notes (hackathon_id, user_id, title, content, link_url, moderation_status, moderation_reason)
+     VALUES (?, ?, ?, ?, '', ?, ?)`, [hackathonId, req.user!.id, title, content, modStatus, mod.reason]);
   if (modStatus === 'approved') {
-    logActivity(req.user!.display_name, `saved chat insight "${title}" to Shared Notes`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `saved chat insight "${title}" to Shared Notes`, req.user!.id, hackathonId);
   }
   res.status(201).json({ ok: true, status: modStatus });
 });
@@ -1235,7 +1263,7 @@ app.post('/api/chat/save-to-task', requireAuth, async (req: AuthedRequest, res: 
   const description = String(req.body?.description || '').trim().slice(0, 1200);
   const rawHackId = Number(req.body?.hackathonId || 0);
   const hackathonId =
-    rawHackId > 0 && db.prepare('SELECT id FROM hackathons WHERE id = ?').get(rawHackId) ? rawHackId : null;
+    rawHackId > 0 && await dbGet('SELECT id FROM hackathons WHERE id = ?', [rawHackId]) ? rawHackId : null;
 
   const mod = await moderateText(`${title}\n${description}`, 'task', req.user!.id);
   if (mod.decision === 'block') {
@@ -1243,29 +1271,27 @@ app.post('/api/chat/save-to-task', requireAuth, async (req: AuthedRequest, res: 
     return;
   }
   const modStatus = mod.decision === 'allow' ? 'approved' : mod.decision === 'flag' ? 'flagged' : 'pending';
-  const maxOrder = db.prepare(`SELECT COALESCE(MAX(sort_order), 0) as m FROM tasks WHERE status = 'todo'`).get() as {
+  const maxOrder = await dbGet(`SELECT COALESCE(MAX(sort_order), 0) as m FROM tasks WHERE status = 'todo'`) as {
     m: number;
   };
-  db.prepare(
-    `INSERT INTO tasks (hackathon_id, title, description, status, created_by, sort_order, moderation_status, moderation_reason)
-     VALUES (?, ?, ?, 'todo', ?, ?, ?, ?)`
-  ).run(hackathonId, title, description, req.user!.id, maxOrder.m + 1, modStatus, mod.reason);
+  await dbRun(`INSERT INTO tasks (hackathon_id, title, description, status, created_by, sort_order, moderation_status, moderation_reason)
+     VALUES (?, ?, ?, 'todo', ?, ?, ?, ?)`, [hackathonId, title, description, req.user!.id, maxOrder.m + 1, modStatus, mod.reason]);
   if (modStatus === 'approved') {
-    logActivity(req.user!.display_name, `created task "${title}" from chat`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `created task "${title}" from chat`, req.user!.id, hackathonId);
   }
   res.status(201).json({ ok: true, status: modStatus });
 });
 
-app.delete('/api/chat', requireAuth, (req: AuthedRequest, res: Response) => {
-  db.prepare('DELETE FROM ai_chat_messages WHERE user_id = ?').run(req.user!.id);
-  db.prepare('DELETE FROM ai_chat_threads WHERE user_id = ?').run(req.user!.id);
+app.delete('/api/chat', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await dbRun('DELETE FROM ai_chat_messages WHERE user_id = ?', [req.user!.id]);
+  await dbRun('DELETE FROM ai_chat_threads WHERE user_id = ?', [req.user!.id]);
   res.json({ ok: true });
 });
 
 // ---------- Team Space ----------
-app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
-  const members = (db.prepare('SELECT * FROM users ORDER BY is_admin DESC, id ASC').all() as UserRow[]).map(sanitizeUser);
-  const hackathons = serializeHackathons(req.user!.id);
+app.get('/api/team-space', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const members = (await dbAll('SELECT * FROM users ORDER BY is_admin DESC, id ASC') as UserRow[]).map(sanitizeUser);
+  const hackathons = await serializeHackathons(req.user!.id);
   const selectedHackathons = hackathons.filter((h) => h.isSelected && !h.isClosed);
   const activeHackIdParam = Number(req.query.hackathonId || 0);
   const activeHackathon =
@@ -1277,19 +1303,13 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
   const filterHackId = activeHackathon?.id ?? null;
 
   // Auto-close expired polls
-  db.prepare(
-    `UPDATE polls SET is_closed = 1 WHERE is_closed = 0 AND ends_at IS NOT NULL AND datetime(ends_at) <= datetime('now')`
-  ).run();
+  await dbRun(`UPDATE polls SET is_closed = 1 WHERE is_closed = 0 AND ends_at IS NOT NULL AND datetime(ends_at) <= datetime('now')`);
 
   const messages = (
-    db
-      .prepare(
-        `SELECT m.*, u.display_name, u.role FROM team_messages m
+    await dbAll(`SELECT m.*, u.display_name, u.role FROM team_messages m
          JOIN users u ON u.id = m.user_id
          WHERE m.moderation_status = 'approved'
-         ORDER BY m.id DESC LIMIT 80`
-      )
-      .all() as Array<{
+         ORDER BY m.id DESC LIMIT 80`) as Array<{
       id: number;
       hackathon_id: number | null;
       user_id: number;
@@ -1327,14 +1347,10 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
     });
 
   const notes = (
-    db
-      .prepare(
-        `SELECT n.*, u.display_name FROM shared_notes n
+    await dbAll(`SELECT n.*, u.display_name FROM shared_notes n
          JOIN users u ON u.id = n.user_id
          WHERE n.moderation_status = 'approved'
-         ORDER BY n.pinned DESC, n.id DESC LIMIT 40`
-      )
-      .all() as Array<{
+         ORDER BY n.pinned DESC, n.id DESC LIMIT 40`) as Array<{
       id: number;
       hackathon_id: number | null;
       title: string;
@@ -1355,14 +1371,10 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
     createdAt: n.created_at,
   }));
 
-  const pollRows = db
-    .prepare(
-      `SELECT p.*, u.display_name FROM polls p
+  const pollRows = await dbAll(`SELECT p.*, u.display_name FROM polls p
        JOIN users u ON u.id = p.user_id
        WHERE p.moderation_status = 'approved'
-       ORDER BY p.is_closed ASC, p.id DESC LIMIT 20`
-    )
-    .all() as Array<{
+       ORDER BY p.is_closed ASC, p.id DESC LIMIT 20`) as Array<{
     id: number;
     hackathon_id: number | null;
     question: string;
@@ -1374,7 +1386,7 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
     created_at: string;
   }>;
 
-  const pollVotes = db.prepare('SELECT poll_id, user_id, choice FROM poll_votes').all() as Array<{
+  const pollVotes = await dbAll('SELECT poll_id, user_id, choice FROM poll_votes') as Array<{
     poll_id: number;
     user_id: number;
     choice: 'a' | 'b';
@@ -1404,15 +1416,11 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
   });
 
   const shoutouts = (
-    db
-      .prepare(
-        `SELECT s.*, uf.display_name as from_name, ut.display_name as to_name FROM shoutouts s
+    await dbAll(`SELECT s.*, uf.display_name as from_name, ut.display_name as to_name FROM shoutouts s
          JOIN users uf ON uf.id = s.from_user_id
          JOIN users ut ON ut.id = s.to_user_id
          WHERE s.moderation_status = 'approved'
-         ORDER BY s.id DESC LIMIT 30`
-      )
-      .all() as Array<{
+         ORDER BY s.id DESC LIMIT 30`) as Array<{
       id: number;
       from_name: string;
       to_name: string;
@@ -1427,14 +1435,10 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
     createdAt: s.created_at,
   }));
 
-  const ideaRows = db
-    .prepare(
-      `SELECT i.*, u.display_name FROM ideas i
+  const ideaRows = await dbAll(`SELECT i.*, u.display_name FROM ideas i
        JOIN users u ON u.id = i.user_id
        WHERE i.moderation_status = 'approved'
-       ORDER BY i.id DESC LIMIT 40`
-    )
-    .all() as Array<{
+       ORDER BY i.id DESC LIMIT 40`) as Array<{
     id: number;
     hackathon_id: number | null;
     title: string;
@@ -1444,7 +1448,7 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
     created_at: string;
   }>;
 
-  const allIdeaVotes = db.prepare('SELECT idea_id, user_id FROM idea_votes').all() as Array<{
+  const allIdeaVotes = await dbAll('SELECT idea_id, user_id FROM idea_votes') as Array<{
     idea_id: number;
     user_id: number;
   }>;
@@ -1466,14 +1470,8 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
 
   const checklist = (
     filterHackId
-      ? db
-          .prepare(
-            `SELECT * FROM checklist_items WHERE moderation_status = 'approved' AND (hackathon_id = ? OR hackathon_id IS NULL) ORDER BY id ASC`
-          )
-          .all(filterHackId)
-      : db
-          .prepare(`SELECT * FROM checklist_items WHERE moderation_status = 'approved' ORDER BY id ASC`)
-          .all()
+      ? await dbAll(`SELECT * FROM checklist_items WHERE moderation_status = 'approved' AND (hackathon_id = ? OR hackathon_id IS NULL) ORDER BY id ASC`, [filterHackId])
+      : await dbAll(`SELECT * FROM checklist_items WHERE moderation_status = 'approved' ORDER BY id ASC`)
   ) as Array<{
     id: number;
     hackathon_id: number | null;
@@ -1484,12 +1482,10 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
   }>;
 
   const activity = (
-    db.prepare('SELECT id, actor_name as actorName, message, created_at as createdAt FROM activity_log ORDER BY id DESC LIMIT 30').all()
+    await dbAll('SELECT id, actor_name as actorName, message, created_at as createdAt FROM activity_log ORDER BY id DESC LIMIT 30')
   );
 
-  const userTasks = db
-    .prepare(`SELECT id, title, status FROM tasks WHERE assignee_id = ? AND status != 'done' AND moderation_status = 'approved' ORDER BY id DESC`)
-    .all(req.user!.id) as Array<{ id: number; title: string; status: string }>;
+  const userTasks = await dbAll(`SELECT id, title, status FROM tasks WHERE assignee_id = ? AND status != 'done' AND moderation_status = 'approved' ORDER BY id DESC`, [req.user!.id]) as Array<{ id: number; title: string; status: string }>;
 
   res.json({
     members,
@@ -1509,10 +1505,10 @@ app.get('/api/team-space', requireAuth, (req: AuthedRequest, res: Response) => {
       createdAt: c.created_at,
     })),
     timers: {
-      focus: getTimerState('focus'),
-      pitch: getTimerState('pitch'),
+      focus: await getTimerState('focus'),
+      pitch: await getTimerState('pitch'),
     },
-    selectedTeamName: getConfig('selected_team_name', ''),
+    selectedTeamName: await getConfig('selected_team_name', ''),
     activity,
     myOpenTasks: userTasks,
   });
@@ -1532,14 +1528,12 @@ app.post('/api/team-space/messages', requireAuth, async (req: AuthedRequest, res
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO team_messages (hackathon_id, user_id, content, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)'
-  ).run(hackathonId, req.user!.id, content, status, mod.reason);
+  await dbRun('INSERT INTO team_messages (hackathon_id, user_id, content, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)', [hackathonId, req.user!.id, content, status, mod.reason]);
 
   res.status(201).json({ status, moderation: mod });
 });
 
-app.post('/api/team-space/messages/:id/react', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/messages/:id/react', requireAuth, async (req: AuthedRequest, res: Response) => {
   const msgId = Number(req.params.id);
   const emoji = String(req.body?.emoji || '').trim().slice(0, 8);
   const allowed = ['👍', '🔥', '🚀', '❤️', '🎉', '👀'];
@@ -1547,7 +1541,7 @@ app.post('/api/team-space/messages/:id/react', requireAuth, (req: AuthedRequest,
     res.status(400).json({ error: 'Unsupported reaction.' });
     return;
   }
-  const row = db.prepare('SELECT reactions FROM team_messages WHERE id = ?').get(msgId) as { reactions: string } | undefined;
+  const row = await dbGet('SELECT reactions FROM team_messages WHERE id = ?', [msgId]) as { reactions: string } | undefined;
   if (!row) {
     res.status(404).json({ error: 'Message not found.' });
     return;
@@ -1565,7 +1559,7 @@ app.post('/api/team-space/messages/:id/react', requireAuth, (req: AuthedRequest,
   } else {
     reactions[emoji] = [...list, req.user!.id];
   }
-  db.prepare('UPDATE team_messages SET reactions = ? WHERE id = ?').run(JSON.stringify(reactions), msgId);
+  await dbRun('UPDATE team_messages SET reactions = ? WHERE id = ?', [JSON.stringify(reactions), msgId]);
   res.json({ reactions });
 });
 
@@ -1584,13 +1578,11 @@ app.post('/api/team-space/stuck', requireAuth, async (req: AuthedRequest, res: R
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare('UPDATE users SET is_stuck = 1, stuck_task_title = ? WHERE id = ?').run(taskTitle, req.user!.id);
-  db.prepare(
-    'INSERT INTO team_messages (hackathon_id, user_id, content, is_stuck, stuck_task_title, moderation_status, moderation_reason) VALUES (?, ?, ?, 1, ?, ?, ?)'
-  ).run(hackathonId, req.user!.id, msgText, taskTitle, status, mod.reason);
+  await dbRun('UPDATE users SET is_stuck = 1, stuck_task_title = ? WHERE id = ?', [taskTitle, req.user!.id]);
+  await dbRun('INSERT INTO team_messages (hackathon_id, user_id, content, is_stuck, stuck_task_title, moderation_status, moderation_reason) VALUES (?, ?, ?, 1, ?, ?, ?)', [hackathonId, req.user!.id, msgText, taskTitle, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `flagged needing help on '${taskTitle}'`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `flagged needing help on '${taskTitle}'`, req.user!.id, hackathonId);
   }
   res.status(201).json({ status, moderation: mod });
 });
@@ -1617,24 +1609,22 @@ app.post('/api/team-space/notes', requireAuth, async (req: AuthedRequest, res: R
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO shared_notes (hackathon_id, user_id, title, content, link_url, pinned, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-  ).run(hackathonId, req.user!.id, title, content, linkUrl, pinned ? 1 : 0, status, mod.reason);
+  await dbRun('INSERT INTO shared_notes (hackathon_id, user_id, title, content, link_url, pinned, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [hackathonId, req.user!.id, title, content, linkUrl, pinned ? 1 : 0, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `added note '${title}'`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `added note '${title}'`, req.user!.id, hackathonId);
   }
   res.status(201).json({ status, moderation: mod });
 });
 
-app.patch('/api/team-space/notes/:id/pin', requireAuth, (req: AuthedRequest, res: Response) => {
+app.patch('/api/team-space/notes/:id/pin', requireAuth, async (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
-  const note = db.prepare('SELECT pinned FROM shared_notes WHERE id = ?').get(id) as { pinned: number } | undefined;
+  const note = await dbGet('SELECT pinned FROM shared_notes WHERE id = ?', [id]) as { pinned: number } | undefined;
   if (!note) {
     res.status(404).json({ error: 'Note not found.' });
     return;
   }
-  db.prepare('UPDATE shared_notes SET pinned = ? WHERE id = ?').run(note.pinned === 1 ? 0 : 1, id);
+  await dbRun('UPDATE shared_notes SET pinned = ? WHERE id = ?', [note.pinned === 1 ? 0 : 1, id]);
   res.json({ pinned: note.pinned !== 1 });
 });
 
@@ -1657,24 +1647,22 @@ app.post('/api/team-space/polls', requireAuth, async (req: AuthedRequest, res: R
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
   const endsAt = new Date(Date.now() + durationMinutes * 60 * 1000).toISOString();
-  db.prepare(
-    'INSERT INTO polls (hackathon_id, user_id, question, option_a, option_b, ends_at, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-  ).run(hackathonId, req.user!.id, question, optionA, optionB, endsAt, status, mod.reason);
+  await dbRun('INSERT INTO polls (hackathon_id, user_id, question, option_a, option_b, ends_at, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [hackathonId, req.user!.id, question, optionA, optionB, endsAt, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `started poll '${question}'`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `started poll '${question}'`, req.user!.id, hackathonId);
   }
   res.status(201).json({ status, moderation: mod });
 });
 
-app.post('/api/team-space/polls/:id/vote', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/polls/:id/vote', requireAuth, async (req: AuthedRequest, res: Response) => {
   const pollId = Number(req.params.id);
   const choice = String(req.body?.choice || '');
   if (choice !== 'a' && choice !== 'b') {
     res.status(400).json({ error: 'Invalid poll option.' });
     return;
   }
-  const poll = db.prepare(`SELECT id, is_closed, ends_at FROM polls WHERE id = ? AND moderation_status = 'approved'`).get(pollId) as
+  const poll = await dbGet(`SELECT id, is_closed, ends_at FROM polls WHERE id = ? AND moderation_status = 'approved'`, [pollId]) as
     | { id: number; is_closed: number; ends_at: string | null }
     | undefined;
   if (!poll) {
@@ -1685,13 +1673,11 @@ app.post('/api/team-space/polls/:id/vote', requireAuth, (req: AuthedRequest, res
     res.status(400).json({ error: 'This poll is closed.' });
     return;
   }
-  db.prepare(
-    'INSERT INTO poll_votes (poll_id, user_id, choice) VALUES (?, ?, ?) ON CONFLICT(poll_id, user_id) DO UPDATE SET choice = excluded.choice'
-  ).run(pollId, req.user!.id, choice);
+  await dbRun('INSERT INTO poll_votes (poll_id, user_id, choice) VALUES (?, ?, ?) ON CONFLICT(poll_id, user_id) DO UPDATE SET choice = excluded.choice', [pollId, req.user!.id, choice]);
 
-  const total = (db.prepare('SELECT COUNT(*) as cnt FROM poll_votes WHERE poll_id = ?').get(pollId) as { cnt: number }).cnt;
+  const total = (await dbGet('SELECT COUNT(*) as cnt FROM poll_votes WHERE poll_id = ?', [pollId]) as { cnt: number }).cnt;
   if (total >= MAX_TEAM_SIZE) {
-    db.prepare('UPDATE polls SET is_closed = 1 WHERE id = ?').run(pollId);
+    await dbRun('UPDATE polls SET is_closed = 1 WHERE id = ?', [pollId]);
   }
   res.json({ ok: true, totalVotes: total });
 });
@@ -1700,7 +1686,7 @@ app.post('/api/team-space/shoutouts', requireAuth, async (req: AuthedRequest, re
   const toUserId = Number(req.body?.toUserId);
   const message = String(req.body?.message || '').trim().slice(0, 280);
   const hackathonId = req.body?.hackathonId ? Number(req.body.hackathonId) : null;
-  const target = db.prepare('SELECT id, display_name FROM users WHERE id = ?').get(toUserId) as
+  const target = await dbGet('SELECT id, display_name FROM users WHERE id = ?', [toUserId]) as
     | { id: number; display_name: string }
     | undefined;
   if (!target || !message) {
@@ -1713,12 +1699,10 @@ app.post('/api/team-space/shoutouts', requireAuth, async (req: AuthedRequest, re
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO shoutouts (hackathon_id, from_user_id, to_user_id, message, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(hackathonId, req.user!.id, toUserId, message, status, mod.reason);
+  await dbRun('INSERT INTO shoutouts (hackathon_id, from_user_id, to_user_id, message, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?)', [hackathonId, req.user!.id, toUserId, message, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `sent a shout-out to ${target.display_name}`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `sent a shout-out to ${target.display_name}`, req.user!.id, hackathonId);
   }
   res.status(201).json({ status, moderation: mod });
 });
@@ -1738,26 +1722,22 @@ app.post('/api/team-space/ideas', requireAuth, async (req: AuthedRequest, res: R
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO ideas (hackathon_id, user_id, title, body, color, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(hackathonId, req.user!.id, title, body, color, status, mod.reason);
+  await dbRun('INSERT INTO ideas (hackathon_id, user_id, title, body, color, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?, ?, ?)', [hackathonId, req.user!.id, title, body, color, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `pinned idea '${title}'`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `pinned idea '${title}'`, req.user!.id, hackathonId);
   }
   res.status(201).json({ status, moderation: mod });
 });
 
-app.post('/api/team-space/ideas/:id/vote', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/ideas/:id/vote', requireAuth, async (req: AuthedRequest, res: Response) => {
   const ideaId = Number(req.params.id);
-  const existing = db
-    .prepare('SELECT 1 FROM idea_votes WHERE idea_id = ? AND user_id = ?')
-    .get(ideaId, req.user!.id);
+  const existing = await dbGet('SELECT 1 FROM idea_votes WHERE idea_id = ? AND user_id = ?', [ideaId, req.user!.id]);
   if (existing) {
-    db.prepare('DELETE FROM idea_votes WHERE idea_id = ? AND user_id = ?').run(ideaId, req.user!.id);
+    await dbRun('DELETE FROM idea_votes WHERE idea_id = ? AND user_id = ?', [ideaId, req.user!.id]);
     res.json({ voted: false });
   } else {
-    db.prepare('INSERT INTO idea_votes (idea_id, user_id) VALUES (?, ?)').run(ideaId, req.user!.id);
+    await dbRun('INSERT INTO idea_votes (idea_id, user_id) VALUES (?, ?)', [ideaId, req.user!.id]);
     res.json({ voted: true });
   }
 });
@@ -1776,15 +1756,13 @@ app.post('/api/team-space/checklist', requireAuth, async (req: AuthedRequest, re
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO checklist_items (hackathon_id, user_id, label, category, checked, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, 0, ?, ?)'
-  ).run(hackathonId, req.user!.id, label, category, status, mod.reason);
+  await dbRun('INSERT INTO checklist_items (hackathon_id, user_id, label, category, checked, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, 0, ?, ?)', [hackathonId, req.user!.id, label, category, status, mod.reason]);
   res.status(201).json({ status, moderation: mod });
 });
 
-app.patch('/api/team-space/checklist/:id/toggle', requireAuth, (req: AuthedRequest, res: Response) => {
+app.patch('/api/team-space/checklist/:id/toggle', requireAuth, async (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
-  const row = db.prepare('SELECT checked, label, hackathon_id FROM checklist_items WHERE id = ?').get(id) as
+  const row = await dbGet('SELECT checked, label, hackathon_id FROM checklist_items WHERE id = ?', [id]) as
     | { checked: number; label: string; hackathon_id: number | null }
     | undefined;
   if (!row) {
@@ -1792,16 +1770,16 @@ app.patch('/api/team-space/checklist/:id/toggle', requireAuth, (req: AuthedReque
     return;
   }
   const next = row.checked === 1 ? 0 : 1;
-  db.prepare('UPDATE checklist_items SET checked = ?, checked_by = ? WHERE id = ?').run(next, req.user!.id, id);
+  await dbRun('UPDATE checklist_items SET checked = ?, checked_by = ? WHERE id = ?', [next, req.user!.id, id]);
   if (next === 1) {
-    logActivity(req.user!.display_name, `checked off '${row.label}'`, req.user!.id, row.hackathon_id);
+    await logActivity(req.user!.display_name, `checked off '${row.label}'`, req.user!.id, row.hackathon_id);
   }
   res.json({ checked: next === 1 });
 });
 
-app.post('/api/team-space/jitsi/start', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/jitsi/start', requireAuth, async (req: AuthedRequest, res: Response) => {
   const hackathonId = Number(req.body?.hackathonId);
-  const hack = db.prepare('SELECT id, name, jitsi_room FROM hackathons WHERE id = ?').get(hackathonId) as
+  const hack = await dbGet('SELECT id, name, jitsi_room FROM hackathons WHERE id = ?', [hackathonId]) as
     | { id: number; name: string; jitsi_room: string | null }
     | undefined;
   if (!hack) {
@@ -1814,84 +1792,68 @@ app.post('/api/team-space/jitsi/start', requireAuth, (req: AuthedRequest, res: R
   }
   const token = crypto.randomBytes(6).toString('hex');
   const room = `hackcrew-${slugify(hack.name)}-${token}`;
-  db.prepare(`UPDATE hackathons SET jitsi_room = ?, jitsi_started_by = ?, jitsi_started_at = datetime('now') WHERE id = ?`).run(
-    room,
+  await dbRun(`UPDATE hackathons SET jitsi_room = ?, jitsi_started_by = ?, jitsi_started_at = datetime('now') WHERE id = ?`, [room,
     req.user!.id,
-    hack.id
-  );
-  logActivity(req.user!.display_name, `started a video call for '${hack.name}'`, req.user!.id, hack.id);
+    hack.id]);
+  await logActivity(req.user!.display_name, `started a video call for '${hack.name}'`, req.user!.id, hack.id);
   res.json({ room });
 });
 
-app.post('/api/team-space/jitsi/end', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/jitsi/end', requireAuth, async (req: AuthedRequest, res: Response) => {
   const hackathonId = Number(req.body?.hackathonId);
-  db.prepare('UPDATE hackathons SET jitsi_room = NULL, jitsi_started_by = NULL, jitsi_started_at = NULL WHERE id = ?').run(
-    hackathonId
-  );
-  logActivity(req.user!.display_name, 'ended the team video call', req.user!.id, hackathonId);
+  await dbRun('UPDATE hackathons SET jitsi_room = NULL, jitsi_started_by = NULL, jitsi_started_at = NULL WHERE id = ?', [hackathonId]);
+  await logActivity(req.user!.display_name, 'ended the team video call', req.user!.id, hackathonId);
   res.json({ ok: true });
 });
 
-app.post('/api/team-space/timers/:name', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/timers/:name', requireAuth, async (req: AuthedRequest, res: Response) => {
   const name = req.params.name;
   if (name !== 'focus' && name !== 'pitch') {
     res.status(404).json({ error: 'Unknown timer.' });
     return;
   }
   const action = String(req.body?.action || '');
-  const current = getTimerState(name);
+  const current = await getTimerState(name);
 
   if (action === 'start') {
     const remaining = current.remainingSeconds > 0 ? current.remainingSeconds : current.durationSeconds;
     const endsAt = new Date(Date.now() + remaining * 1000).toISOString();
-    db.prepare(
-      `UPDATE timers SET is_running = 1, remaining_seconds = ?, ends_at = ?, updated_by = ?, updated_at = datetime('now') WHERE name = ?`
-    ).run(remaining, endsAt, req.user!.id, name);
+    await dbRun(`UPDATE timers SET is_running = 1, remaining_seconds = ?, ends_at = ?, updated_by = ?, updated_at = datetime('now') WHERE name = ?`, [remaining, endsAt, req.user!.id, name]);
   } else if (action === 'pause') {
-    db.prepare(
-      `UPDATE timers SET is_running = 0, remaining_seconds = ?, ends_at = NULL, updated_by = ?, updated_at = datetime('now') WHERE name = ?`
-    ).run(current.remainingSeconds, req.user!.id, name);
+    await dbRun(`UPDATE timers SET is_running = 0, remaining_seconds = ?, ends_at = NULL, updated_by = ?, updated_at = datetime('now') WHERE name = ?`, [current.remainingSeconds, req.user!.id, name]);
   } else if (action === 'reset') {
-    db.prepare(
-      `UPDATE timers SET is_running = 0, remaining_seconds = duration_seconds, ends_at = NULL, updated_by = ?, updated_at = datetime('now') WHERE name = ?`
-    ).run(req.user!.id, name);
+    await dbRun(`UPDATE timers SET is_running = 0, remaining_seconds = duration_seconds, ends_at = NULL, updated_by = ?, updated_at = datetime('now') WHERE name = ?`, [req.user!.id, name]);
   } else if (action === 'set_duration' && name === 'focus') {
     const mins = Math.min(90, Math.max(5, Number(req.body?.minutes || 25)));
     const secs = Math.round(mins * 60);
-    db.prepare(
-      `UPDATE timers SET duration_seconds = ?, remaining_seconds = ?, is_running = 0, ends_at = NULL, updated_by = ?, updated_at = datetime('now') WHERE name = ?`
-    ).run(secs, secs, req.user!.id, name);
+    await dbRun(`UPDATE timers SET duration_seconds = ?, remaining_seconds = ?, is_running = 0, ends_at = NULL, updated_by = ?, updated_at = datetime('now') WHERE name = ?`, [secs, secs, req.user!.id, name]);
   } else {
     res.status(400).json({ error: 'Invalid timer action.' });
     return;
   }
 
-  res.json({ timer: getTimerState(name) });
+  res.json({ timer: await getTimerState(name) });
 });
 
-app.post('/api/team-space/team-name', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/team-space/team-name', requireAuth, async (req: AuthedRequest, res: Response) => {
   const name = String(req.body?.name || '').trim().slice(0, 60);
   if (!name) {
     res.status(400).json({ error: 'Team name is required.' });
     return;
   }
-  setConfig('selected_team_name', name);
-  logActivity(req.user!.display_name, `locked in the team name '${name}'`, req.user!.id);
+  await setConfig('selected_team_name', name);
+  await logActivity(req.user!.display_name, `locked in the team name '${name}'`, req.user!.id);
   res.json({ selectedTeamName: name });
 });
 
 // ---------- Tasks & Kanban ----------
-app.get('/api/tasks', requireAuth, (req: AuthedRequest, res: Response) => {
-  const rows = db
-    .prepare(
-      `SELECT t.*, ua.display_name as assignee_name, uc.display_name as creator_name
+app.get('/api/tasks', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const rows = await dbAll(`SELECT t.*, ua.display_name as assignee_name, uc.display_name as creator_name
        FROM tasks t
        LEFT JOIN users ua ON ua.id = t.assignee_id
        JOIN users uc ON uc.id = t.created_by
        WHERE t.moderation_status = 'approved'
-       ORDER BY t.sort_order ASC, t.id DESC`
-    )
-    .all() as Array<{
+       ORDER BY t.sort_order ASC, t.id DESC`) as Array<{
     id: number;
     hackathon_id: number | null;
     title: string;
@@ -1907,15 +1869,11 @@ app.get('/api/tasks', requireAuth, (req: AuthedRequest, res: Response) => {
     updated_at: string;
   }>;
 
-  const comments = db
-    .prepare(
-      `SELECT c.id, c.task_id, c.content, c.created_at, u.display_name
+  const comments = await dbAll(`SELECT c.id, c.task_id, c.content, c.created_at, u.display_name
        FROM task_comments c
        JOIN users u ON u.id = c.user_id
        WHERE c.moderation_status = 'approved'
-       ORDER BY c.id ASC`
-    )
-    .all() as Array<{ id: number; task_id: number; content: string; created_at: string; display_name: string }>;
+       ORDER BY c.id ASC`) as Array<{ id: number; task_id: number; content: string; created_at: string; display_name: string }>;
 
   const nowMs = Date.now();
   const tasks = rows.map((t) => {
@@ -1963,17 +1921,13 @@ app.post('/api/tasks', requireAuth, async (req: AuthedRequest, res: Response) =>
   }
 
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  const info = db
-    .prepare(
-      `INSERT INTO tasks (hackathon_id, title, description, status, assignee_id, created_by, due_date, moderation_status, moderation_reason)
-       VALUES (?, ?, ?, 'todo', ?, ?, ?, ?, ?)`
-    )
-    .run(hackathonId, title, description, assigneeId, req.user!.id, dueDate || null, status, mod.reason);
+  const info = await dbRun(`INSERT INTO tasks (hackathon_id, title, description, status, assignee_id, created_by, due_date, moderation_status, moderation_reason)
+       VALUES (?, ?, ?, 'todo', ?, ?, ?, ?, ?)`, [hackathonId, title, description, assigneeId, req.user!.id, dueDate || null, status, mod.reason]);
 
   if (status === 'approved') {
-    logActivity(req.user!.display_name, `created task '${title}'`, req.user!.id, hackathonId);
+    await logActivity(req.user!.display_name, `created task '${title}'`, req.user!.id, hackathonId);
     if (assigneeId && assigneeId !== req.user!.id) {
-      pushNotification(
+      await pushNotification(
         assigneeId,
         'assignment',
         `New task assigned: ${title}`,
@@ -1988,7 +1942,7 @@ app.post('/api/tasks', requireAuth, async (req: AuthedRequest, res: Response) =>
 
 app.patch('/api/tasks/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
+  const existing = await dbGet('SELECT * FROM tasks WHERE id = ?', [id]) as
     | { id: number; title: string; description: string; status: string; assignee_id: number | null; due_date: string | null; hackathon_id: number | null }
     | undefined;
   if (!existing) {
@@ -2020,26 +1974,22 @@ app.patch('/api/tasks/:id', requireAuth, async (req: AuthedRequest, res: Respons
       return;
     }
     if (mod.decision !== 'allow') {
-      db.prepare('UPDATE tasks SET moderation_status = ?, moderation_reason = ? WHERE id = ?').run(
-        mod.decision,
+      await dbRun('UPDATE tasks SET moderation_status = ?, moderation_reason = ? WHERE id = ?', [mod.decision,
         mod.reason,
-        id
-      );
+        id]);
       res.json({ status: mod.decision, moderation: mod });
       return;
     }
   }
 
-  db.prepare(
-    `UPDATE tasks SET title = ?, description = ?, status = ?, assignee_id = ?, due_date = ?, sort_order = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(nextTitle, nextDesc, nextStatus, nextAssignee, nextDue, nextOrder, id);
+  await dbRun(`UPDATE tasks SET title = ?, description = ?, status = ?, assignee_id = ?, due_date = ?, sort_order = ?, updated_at = datetime('now') WHERE id = ?`, [nextTitle, nextDesc, nextStatus, nextAssignee, nextDue, nextOrder, id]);
 
   if (nextStatus !== existing.status) {
     const label = nextStatus === 'todo' ? 'To Do' : nextStatus === 'in_progress' ? 'In Progress' : 'Done';
-    logActivity(req.user!.display_name, `moved '${nextTitle}' to ${label}`, req.user!.id, existing.hackathon_id);
+    await logActivity(req.user!.display_name, `moved '${nextTitle}' to ${label}`, req.user!.id, existing.hackathon_id);
   }
   if (nextAssignee && nextAssignee !== existing.assignee_id && nextAssignee !== req.user!.id) {
-    pushNotification(
+    await pushNotification(
       nextAssignee,
       'assignment',
       `Task assigned: ${nextTitle}`,
@@ -2052,9 +2002,9 @@ app.patch('/api/tasks/:id', requireAuth, async (req: AuthedRequest, res: Respons
   res.json({ ok: true });
 });
 
-app.delete('/api/tasks/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+app.delete('/api/tasks/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
-  db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+  await dbRun('DELETE FROM tasks WHERE id = ?', [id]);
   res.json({ ok: true });
 });
 
@@ -2065,7 +2015,7 @@ app.post('/api/tasks/:id/comments', requireAuth, async (req: AuthedRequest, res:
     res.status(400).json({ error: 'Comment cannot be empty.' });
     return;
   }
-  const task = db.prepare('SELECT id, title FROM tasks WHERE id = ?').get(taskId) as { id: number; title: string } | undefined;
+  const task = await dbGet('SELECT id, title FROM tasks WHERE id = ?', [taskId]) as { id: number; title: string } | undefined;
   if (!task) {
     res.status(404).json({ error: 'Task not found.' });
     return;
@@ -2076,16 +2026,14 @@ app.post('/api/tasks/:id/comments', requireAuth, async (req: AuthedRequest, res:
     return;
   }
   const status = mod.decision === 'allow' ? 'approved' : mod.decision;
-  db.prepare(
-    'INSERT INTO task_comments (task_id, user_id, content, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)'
-  ).run(taskId, req.user!.id, content, status, mod.reason);
+  await dbRun('INSERT INTO task_comments (task_id, user_id, content, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)', [taskId, req.user!.id, content, status, mod.reason]);
   res.status(201).json({ status, moderation: mod });
 });
 
 // ---------- Submission Tracker (Stretch) ----------
-app.get('/api/submissions', requireAuth, (req: AuthedRequest, res: Response) => {
-  const hackathons = serializeHackathons(req.user!.id);
-  const rows = db.prepare('SELECT * FROM submissions').all() as Array<{
+app.get('/api/submissions', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const hackathons = await serializeHackathons(req.user!.id);
+  const rows = await dbAll('SELECT * FROM submissions') as Array<{
     hackathon_id: number;
     repo_url: string;
     demo_url: string;
@@ -2144,8 +2092,7 @@ app.put('/api/submissions/:hackathonId', requireAuth, async (req: AuthedRequest,
     }
   }
 
-  db.prepare(
-    `INSERT INTO submissions (hackathon_id, repo_url, demo_url, deck_url, notes, updated_by, updated_at)
+  await dbRun(`INSERT INTO submissions (hackathon_id, repo_url, demo_url, deck_url, notes, updated_by, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(hackathon_id) DO UPDATE SET
        repo_url = excluded.repo_url,
@@ -2153,22 +2100,17 @@ app.put('/api/submissions/:hackathonId', requireAuth, async (req: AuthedRequest,
        deck_url = excluded.deck_url,
        notes = excluded.notes,
        updated_by = excluded.updated_by,
-       updated_at = datetime('now')`
-  ).run(hackId, repoRaw, demoRaw, deckRaw, notes, req.user!.id);
+       updated_at = datetime('now')`, [hackId, repoRaw, demoRaw, deckRaw, notes, req.user!.id]);
 
-  logActivity(req.user!.display_name, 'updated submission links', req.user!.id, hackId);
+  await logActivity(req.user!.display_name, 'updated submission links', req.user!.id, hackId);
   res.json({ ok: true });
 });
 
 // ---------- Notifications (Stretch) ----------
-app.get('/api/notifications', requireAuth, (req: AuthedRequest, res: Response) => {
-  generateDeadlineNotifications(req.user!.id);
-  const notifications = db
-    .prepare(
-      `SELECT id, kind, title, body, link_tab as linkTab, is_read as isRead, created_at as createdAt
-       FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 30`
-    )
-    .all(req.user!.id) as Array<{
+app.get('/api/notifications', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await generateDeadlineNotifications(req.user!.id);
+  const notifications = await dbAll(`SELECT id, kind, title, body, link_tab as linkTab, is_read as isRead, created_at as createdAt
+       FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 30`, [req.user!.id]) as Array<{
     id: number;
     kind: string;
     title: string;
@@ -2183,18 +2125,18 @@ app.get('/api/notifications', requireAuth, (req: AuthedRequest, res: Response) =
   });
 });
 
-app.post('/api/notifications/read-all', requireAuth, (req: AuthedRequest, res: Response) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
+app.post('/api/notifications/read-all', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await dbRun('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [req.user!.id]);
   res.json({ ok: true });
 });
 
-app.post('/api/notifications/:id/read', requireAuth, (req: AuthedRequest, res: Response) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(Number(req.params.id), req.user!.id);
+app.post('/api/notifications/:id/read', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await dbRun('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [Number(req.params.id), req.user!.id]);
   res.json({ ok: true });
 });
 
 // ---------- Admin Panel ----------
-function collectModerationQueue() {
+async function collectModerationQueue() {
   const queue: Array<{
     type: string;
     id: number;
@@ -2205,8 +2147,8 @@ function collectModerationQueue() {
     createdAt: string;
   }> = [];
 
-  const pull = (sql: string, type: string) => {
-    const rows = db.prepare(sql).all() as Array<{
+  const pull = async (sql: string, type: string) => {
+    const rows = (await dbAll(sql)) as Array<{
       id: number;
       author_name: string;
       preview: string;
@@ -2227,61 +2169,63 @@ function collectModerationQueue() {
     }
   };
 
-  pull(
-    `SELECT m.id, u.display_name as author_name, m.content as preview, m.moderation_status, m.moderation_reason, m.created_at
-     FROM team_messages m JOIN users u ON u.id = m.user_id WHERE m.moderation_status IN ('flagged', 'pending')`,
-    'message'
-  );
-  pull(
-    `SELECT t.id, u.display_name as author_name, t.title || ' — ' || t.description as preview, t.moderation_status, t.moderation_reason, t.created_at
-     FROM tasks t JOIN users u ON u.id = t.created_by WHERE t.moderation_status IN ('flagged', 'pending')`,
-    'task'
-  );
-  pull(
-    `SELECT c.id, u.display_name as author_name, c.content as preview, c.moderation_status, c.moderation_reason, c.created_at
-     FROM task_comments c JOIN users u ON u.id = c.user_id WHERE c.moderation_status IN ('flagged', 'pending')`,
-    'task_comment'
-  );
-  pull(
-    `SELECT n.id, u.display_name as author_name, n.title || ' — ' || n.content as preview, n.moderation_status, n.moderation_reason, n.created_at
-     FROM shared_notes n JOIN users u ON u.id = n.user_id WHERE n.moderation_status IN ('flagged', 'pending')`,
-    'note'
-  );
-  pull(
-    `SELECT i.id, u.display_name as author_name, i.title || ' — ' || i.body as preview, i.moderation_status, i.moderation_reason, i.created_at
-     FROM ideas i JOIN users u ON u.id = i.user_id WHERE i.moderation_status IN ('flagged', 'pending')`,
-    'idea'
-  );
-  pull(
-    `SELECT s.id, u.display_name as author_name, s.message as preview, s.moderation_status, s.moderation_reason, s.created_at
-     FROM shoutouts s JOIN users u ON u.id = s.from_user_id WHERE s.moderation_status IN ('flagged', 'pending')`,
-    'shoutout'
-  );
-  pull(
-    `SELECT p.id, u.display_name as author_name, p.question || ' [' || p.option_a || ' / ' || p.option_b || ']' as preview, p.moderation_status, p.moderation_reason, p.created_at
-     FROM polls p JOIN users u ON u.id = p.user_id WHERE p.moderation_status IN ('flagged', 'pending')`,
-    'poll'
-  );
-  pull(
-    `SELECT ht.id, u.display_name as author_name, ht.tag as preview, ht.moderation_status, ht.moderation_reason, ht.created_at
-     FROM hackathon_tags ht JOIN users u ON u.id = ht.user_id WHERE ht.moderation_status IN ('flagged', 'pending')`,
-    'tag'
-  );
-  pull(
-    `SELECT ci.id, COALESCE(u.display_name, 'Member') as author_name, ci.label as preview, ci.moderation_status, ci.moderation_reason, ci.created_at
-     FROM checklist_items ci LEFT JOIN users u ON u.id = ci.user_id WHERE ci.moderation_status IN ('flagged', 'pending')`,
-    'checklist'
-  );
+  await Promise.all([
+    pull(
+      `SELECT m.id, u.display_name as author_name, m.content as preview, m.moderation_status, m.moderation_reason, m.created_at
+       FROM team_messages m JOIN users u ON u.id = m.user_id WHERE m.moderation_status IN ('flagged', 'pending')`,
+      'message'
+    ),
+    pull(
+      `SELECT t.id, u.display_name as author_name, t.title || ' — ' || t.description as preview, t.moderation_status, t.moderation_reason, t.created_at
+       FROM tasks t JOIN users u ON u.id = t.created_by WHERE t.moderation_status IN ('flagged', 'pending')`,
+      'task'
+    ),
+    pull(
+      `SELECT c.id, u.display_name as author_name, c.content as preview, c.moderation_status, c.moderation_reason, c.created_at
+       FROM task_comments c JOIN users u ON u.id = c.user_id WHERE c.moderation_status IN ('flagged', 'pending')`,
+      'task_comment'
+    ),
+    pull(
+      `SELECT n.id, u.display_name as author_name, n.title || ' — ' || n.content as preview, n.moderation_status, n.moderation_reason, n.created_at
+       FROM shared_notes n JOIN users u ON u.id = n.user_id WHERE n.moderation_status IN ('flagged', 'pending')`,
+      'note'
+    ),
+    pull(
+      `SELECT i.id, u.display_name as author_name, i.title || ' — ' || i.body as preview, i.moderation_status, i.moderation_reason, i.created_at
+       FROM ideas i JOIN users u ON u.id = i.user_id WHERE i.moderation_status IN ('flagged', 'pending')`,
+      'idea'
+    ),
+    pull(
+      `SELECT s.id, u.display_name as author_name, s.message as preview, s.moderation_status, s.moderation_reason, s.created_at
+       FROM shoutouts s JOIN users u ON u.id = s.from_user_id WHERE s.moderation_status IN ('flagged', 'pending')`,
+      'shoutout'
+    ),
+    pull(
+      `SELECT p.id, u.display_name as author_name, p.question || ' [' || p.option_a || ' / ' || p.option_b || ']' as preview, p.moderation_status, p.moderation_reason, p.created_at
+       FROM polls p JOIN users u ON u.id = p.user_id WHERE p.moderation_status IN ('flagged', 'pending')`,
+      'poll'
+    ),
+    pull(
+      `SELECT ht.id, u.display_name as author_name, ht.tag as preview, ht.moderation_status, ht.moderation_reason, ht.created_at
+       FROM hackathon_tags ht JOIN users u ON u.id = ht.user_id WHERE ht.moderation_status IN ('flagged', 'pending')`,
+      'tag'
+    ),
+    pull(
+      `SELECT ci.id, COALESCE(u.display_name, 'Member') as author_name, ci.label as preview, ci.moderation_status, ci.moderation_reason, ci.created_at
+       FROM checklist_items ci LEFT JOIN users u ON u.id = ci.user_id WHERE ci.moderation_status IN ('flagged', 'pending')`,
+      'checklist'
+    ),
+  ]);
 
   return queue.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
 }
 
-app.get('/api/admin/overview', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
-  const members = (db.prepare('SELECT * FROM users ORDER BY id ASC').all() as UserRow[]).map(sanitizeUser);
-  const hackathons = serializeHackathons(req.user!.id);
-  const aiStatus = getAiStatus();
+app.get('/api/admin/overview', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+  const members = (await dbAll('SELECT * FROM users ORDER BY id ASC') as UserRow[]).map(sanitizeUser);
+  const hackathons = await serializeHackathons(req.user!.id);
+  const aiStatus = await getAiStatus();
   res.json({
-    queue: collectModerationQueue(),
+    queue: await collectModerationQueue(),
     config: {
       aiConfigured: aiStatus.configured,
       primaryConfigured: aiStatus.primaryConfigured,
@@ -2290,35 +2234,35 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (req: AuthedRequest, r
       aiModel: aiStatus.modelOverride,
       aiModelLabel: aiStatus.modelLabel,
       aiMonthlyCap: aiStatus.monthlyCap,
-      aiMonthlyUsed: getMonthlyUsageCount(),
+      aiMonthlyUsed: await getMonthlyUsageCount(),
       majorOrganisers: getJsonConfig<string[]>('major_organisers', []),
-      prizeThreshold: Number(getConfig('prize_threshold', '10000')) || 10000,
-      demoMode: getConfig('demo_mode', 'false') === 'true',
-      lastSyncAt: getConfig('last_sync_at', ''),
-      lastGoodSyncAt: getConfig('last_good_sync_at', ''),
-      nextSyncAt: getConfig('next_sync_at', ''),
-      lastSyncStatus: getConfig('last_sync_status', 'idle'),
-      lastSyncSummary: getConfig('last_sync_summary', ''),
+      prizeThreshold: Number(await getConfig('prize_threshold', '10000')) || 10000,
+      demoMode: await getConfig('demo_mode', 'false') === 'true',
+      lastSyncAt: await getConfig('last_sync_at', ''),
+      lastGoodSyncAt: await getConfig('last_good_sync_at', ''),
+      nextSyncAt: await getConfig('next_sync_at', ''),
+      lastSyncStatus: await getConfig('last_sync_status', 'idle'),
+      lastSyncSummary: await getConfig('last_sync_summary', ''),
       syncDiagnostics: getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
       feedSources: getFeedSourcesInfo(),
     },
-    aiSettings: getAdminAiSettings(),
-    aiUsage: getAiUsageStats(),
+    aiSettings: await getAdminAiSettings(),
+    aiUsage: await getAiUsageStats(),
     members,
     hackathons,
   });
 });
 
 // ---------- Admin AI Console (Endpoints, Auto Model Fetch, Routing, Limits) ----------
-app.get('/api/admin/ai/settings', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
+app.get('/api/admin/ai/settings', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
   res.json({
-    settings: getAdminAiSettings(),
-    usage: getAiUsageStats(),
+    settings: await getAdminAiSettings(),
+    usage: await getAiUsageStats(),
   });
 });
 
 app.patch('/api/admin/ai/settings', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
-  const result = saveAdminAiSettings(req.body || {});
+  const result = await saveAdminAiSettings(req.body || {});
   if (result.error) {
     res.status(400).json({ error: result.error });
     return;
@@ -2327,17 +2271,17 @@ app.patch('/api/admin/ai/settings', requireAuth, requireAdmin, async (req: Authe
   let fetchResults: unknown[] = [];
   const shouldAutoFetch =
     req.body?.autoFetchNow === true ||
-    (getConfig('ai_auto_fetch_models', 'true') !== 'false' && result.changedSlots.length > 0);
+    (await getConfig('ai_auto_fetch_models', 'true') !== 'false' && result.changedSlots.length > 0);
   if (shouldAutoFetch) {
     const targets = result.changedSlots.length > 0 ? result.changedSlots : (['primary', 'secondary'] as SlotId[]);
     fetchResults = await Promise.all(targets.map((s) => fetchModelsForSlot(s)));
   }
 
-  logActivity(req.user!.display_name, 'updated AI console settings', req.user!.id);
+  await logActivity(req.user!.display_name, 'updated AI console settings', req.user!.id);
   res.json({
     ok: true,
-    settings: getAdminAiSettings(),
-    usage: getAiUsageStats(),
+    settings: await getAdminAiSettings(),
+    usage: await getAiUsageStats(),
     fetchResults,
   });
 });
@@ -2353,8 +2297,8 @@ app.post('/api/admin/ai/fetch-models', requireAuth, requireAdmin, async (req: Au
   res.json({
     ok: true,
     results,
-    settings: getAdminAiSettings(),
-    usage: getAiUsageStats(),
+    settings: await getAdminAiSettings(),
+    usage: await getAiUsageStats(),
   });
 });
 
@@ -2364,20 +2308,20 @@ app.post('/api/admin/ai/test', requireAuth, requireAdmin, async (req: AuthedRequ
   res.json({
     slot,
     ...result,
-    settings: getAdminAiSettings(),
+    settings: await getAdminAiSettings(),
   });
 });
 
-app.get('/api/admin/ai/logs', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
-  res.json({ logs: getRecentAiLogs(15) });
+app.get('/api/admin/ai/logs', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
+  res.json({ logs: await getRecentAiLogs(15) });
 });
 
-app.post('/api/admin/ai/clear-cache', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
-  clearModelCaches();
-  res.json({ ok: true, settings: getAdminAiSettings() });
+app.post('/api/admin/ai/clear-cache', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
+  await clearModelCaches();
+  res.json({ ok: true, settings: await getAdminAiSettings() });
 });
 
-app.post('/api/admin/moderation/:type/:id', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+app.post('/api/admin/moderation/:type/:id', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   const { type } = req.params;
   const id = Number(req.params.id);
   const action = req.body?.action === 'approve' ? 'approve' : 'remove';
@@ -2400,63 +2344,61 @@ app.post('/api/admin/moderation/:type/:id', requireAuth, requireAdmin, (req: Aut
   }
 
   if (action === 'approve') {
-    db.prepare(`UPDATE ${table} SET moderation_status = 'approved', moderation_reason = 'Approved by Admin' WHERE id = ?`).run(id);
-    logActivity(req.user!.display_name, `approved a flagged ${type.replace('_', ' ')}`, req.user!.id);
+    await dbRun(`UPDATE ${table} SET moderation_status = 'approved', moderation_reason = 'Approved by Admin' WHERE id = ?`, [id]);
+    await logActivity(req.user!.display_name, `approved a flagged ${type.replace('_', ' ')}`, req.user!.id);
   } else {
-    db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
-    logActivity(req.user!.display_name, `removed a flagged ${type.replace('_', ' ')}`, req.user!.id);
+    await dbRun(`DELETE FROM ${table} WHERE id = ?`, [id]);
+    await logActivity(req.user!.display_name, `removed a flagged ${type.replace('_', ' ')}`, req.user!.id);
   }
-  res.json({ ok: true, queue: collectModerationQueue() });
+  res.json({ ok: true, queue: await collectModerationQueue() });
 });
 
-app.post('/api/admin/hackathons/:id/select', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+app.post('/api/admin/hackathons/:id/select', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   const id = Number(req.params.id);
   const selected = Boolean(req.body?.selected);
-  const h = db.prepare('SELECT id, name FROM hackathons WHERE id = ?').get(id) as { id: number; name: string } | undefined;
+  const h = await dbGet('SELECT id, name FROM hackathons WHERE id = ?', [id]) as { id: number; name: string } | undefined;
   if (!h) {
     res.status(404).json({ error: 'Hackathon not found.' });
     return;
   }
-  db.prepare(`UPDATE hackathons SET manual_selected = ?, selected_at = CASE WHEN ? = 1 THEN datetime('now') ELSE selected_at END WHERE id = ?`).run(
+  await dbRun(`UPDATE hackathons SET manual_selected = ?, selected_at = CASE WHEN ? = 1 THEN datetime('now') ELSE selected_at END WHERE id = ?`, [selected ? 1 : 0,
     selected ? 1 : 0,
-    selected ? 1 : 0,
-    id
-  );
-  logActivity(req.user!.display_name, `${selected ? 'selected' : 'deselected'} '${h.name}'`, req.user!.id, id);
+    id]);
+  await logActivity(req.user!.display_name, `${selected ? 'selected' : 'deselected'} '${h.name}'`, req.user!.id, id);
   res.json({ ok: true, selected });
 });
 
-app.patch('/api/admin/config', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+app.patch('/api/admin/config', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   if (typeof req.body?.aiModel === 'string') {
     const m = req.body.aiModel.trim();
     if (m === '') {
-      setConfig('ai_model', '');
+      await setConfig('ai_model', '');
     } else if (/^[a-z0-9.\-/:_]+$/i.test(m) && m.length <= 80) {
-      setConfig('ai_model', m);
+      await setConfig('ai_model', m);
     }
   }
   if (req.body?.aiMonthlyCap !== undefined) {
     const cap = Math.max(0, Math.min(1000000, Math.round(Number(req.body.aiMonthlyCap) || 0)));
-    setConfig('ai_monthly_cap', String(cap));
+    await setConfig('ai_monthly_cap', String(cap));
   }
   if (Array.isArray(req.body?.majorOrganisers)) {
     const cleaned = req.body.majorOrganisers
       .map((s: unknown) => String(s).trim().slice(0, 60))
       .filter(Boolean)
       .slice(0, 50);
-    setConfig('major_organisers', JSON.stringify(cleaned));
+    await setConfig('major_organisers', JSON.stringify(cleaned));
   }
   if (req.body?.prizeThreshold !== undefined) {
     const t = Math.max(0, Math.min(10000000, Math.round(Number(req.body.prizeThreshold) || 0)));
-    setConfig('prize_threshold', String(t));
+    await setConfig('prize_threshold', String(t));
   }
-  logActivity(req.user!.display_name, 'updated workspace settings', req.user!.id);
+  await logActivity(req.user!.display_name, 'updated workspace settings', req.user!.id);
   res.json({ ok: true });
 });
 
 app.post('/api/admin/sync', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   const result = await runHackathonSync();
-  logActivity(
+  await logActivity(
     req.user!.display_name,
     result.fetchedCount > 0
       ? `ran live sync (${result.fetchedCount} events from ${result.sources.join(', ')})`
@@ -2466,24 +2408,24 @@ app.post('/api/admin/sync', requireAuth, requireAdmin, async (req: AuthedRequest
   res.json(result);
 });
 
-app.post('/api/admin/demo', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+app.post('/api/admin/demo', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   const enable = Boolean(req.body?.enabled);
   if (enable) {
-    loadDemoData(req.user!.id, req.user!.display_name);
+    await loadDemoData(req.user!.id, req.user!.display_name);
   } else {
-    unloadDemoData(req.user!.id, req.user!.display_name);
+    await unloadDemoData(req.user!.id, req.user!.display_name);
   }
   res.json({ ok: true, demoMode: enable });
 });
 
-app.post('/api/admin/users/:id/reset-password', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+app.post('/api/admin/users/:id/reset-password', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   const userId = Number(req.params.id);
   const newPassword = String(req.body?.newPassword || '');
   if (newPassword.length < 6 || newPassword.length > 128) {
     res.status(400).json({ error: 'New password must be at least 6 characters.' });
     return;
   }
-  const target = db.prepare('SELECT id, display_name FROM users WHERE id = ?').get(userId) as
+  const target = await dbGet('SELECT id, display_name FROM users WHERE id = ?', [userId]) as
     | { id: number; display_name: string }
     | undefined;
   if (!target) {
@@ -2491,9 +2433,9 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireAdmin, (req:
     return;
   }
   const hash = bcrypt.hashSync(newPassword, 10);
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  logActivity(req.user!.display_name, `reset password for ${target.display_name}`, req.user!.id);
+  await dbRun('UPDATE users SET password_hash = ? WHERE id = ?', [hash, userId]);
+  await dbRun('DELETE FROM sessions WHERE user_id = ?', [userId]);
+  await logActivity(req.user!.display_name, `reset password for ${target.display_name}`, req.user!.id);
   res.json({ ok: true });
 });
 
@@ -2502,8 +2444,17 @@ app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API route not found.' });
 });
 
+// Safe error handler for async API failures
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+  console.error('[Server error]', req.method, req.path, msg);
+  if (res.headersSent) return;
+  res.status(500).json({ error: 'Something went wrong on the server.' });
+});
+
 // ---------- Frontend Serving (Vite in dev, dist in prod) ----------
 async function startServer() {
+  await ensureInitialized();
   const isProd = process.env.NODE_ENV === 'production' || fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
   const useViteDev = process.env.NODE_ENV !== 'production';
 
@@ -2529,7 +2480,12 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start HackCrew server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start HackCrew server:', err);
+    process.exit(1);
+  });
+}
+
+export { app, ensureInitialized };
+export default app;

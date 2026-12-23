@@ -1,6 +1,6 @@
 import dns from 'dns/promises';
 import net from 'net';
-import { db, decryptSecret, encryptSecret, getConfig, getJsonConfig, setConfig } from './db.ts';
+import { dbAll, dbGet, dbRun, decryptSecret, encryptSecret, getConfig, getJsonConfig, setConfig } from './db';
 
 export const DEFAULT_SYSTEM_PROMPT =
   'You are CrewPilot, the HackCrew workspace assistant helping a 6-person hackathon team brainstorm ideas, compare tech stacks, scope realistic MVPs, review code snippets, and rehearse pitches. Be clear, practical, structured, and concise. Use Markdown formatting when helpful.';
@@ -225,29 +225,30 @@ function maskKeyHint(key: string): string {
   return `••••${key.slice(-4)}`;
 }
 
-function resolveSlot(slotId: SlotId): ResolvedSlot {
+async function resolveSlot(slotId: SlotId): Promise<ResolvedSlot> {
   const prefix = `ai_${slotId}`;
   const envPrefix = slotId === 'primary' ? 'AI_PRIMARY' : 'AI_SECONDARY';
 
-  const enabled = getConfig(`${prefix}_enabled`, 'true') !== 'false';
-  const label = getConfig(`${prefix}_label`, slotId === 'primary' ? 'Primary endpoint' : 'Secondary endpoint').trim() ||
+  const enabled = (await getConfig(`${prefix}_enabled`, 'true')) !== 'false';
+  const label =
+    (await getConfig(`${prefix}_label`, slotId === 'primary' ? 'Primary endpoint' : 'Secondary endpoint')).trim() ||
     (slotId === 'primary' ? 'Primary endpoint' : 'Secondary endpoint');
 
-  const dbUrl = getConfig(`${prefix}_base_url`, '').trim();
+  const dbUrl = (await getConfig(`${prefix}_base_url`, '')).trim();
   const envUrl = (process.env[`${envPrefix}_BASE_URL`] || '').trim();
   const baseUrlRaw = dbUrl || envUrl;
   const urlSource: 'admin' | 'env' | 'none' = dbUrl ? 'admin' : envUrl ? 'env' : 'none';
 
-  const dbKey = decryptSecret(getConfig(`${prefix}_api_key_enc`, ''));
+  const dbKey = decryptSecret(await getConfig(`${prefix}_api_key_enc`, ''));
   const envKey = (process.env[`${envPrefix}_API_KEY`] || '').trim();
   const apiKey = dbKey || envKey;
   const keySource: 'admin' | 'env' | 'none' = dbKey ? 'admin' : envKey ? 'env' : 'none';
 
-  const dbModel = getConfig(`${prefix}_model`, '').trim();
+  const dbModel = (await getConfig(`${prefix}_model`, '')).trim();
   const envModel = (process.env[`${envPrefix}_MODEL`] || '').trim();
   const defaultModel = dbModel || envModel;
 
-  const cachedModels = getJsonConfig<string[]>(`${prefix}_models_cache`, []).filter(
+  const cachedModels = (await getJsonConfig<string[]>(`${prefix}_models_cache`, [])).filter(
     (m) => typeof m === 'string' && m.trim().length > 0
   );
 
@@ -263,8 +264,8 @@ function resolveSlot(slotId: SlotId): ResolvedSlot {
     urlSource,
     defaultModel,
     cachedModels,
-    modelsFetchedAt: getConfig(`${prefix}_models_fetched_at`, ''),
-    modelsError: getConfig(`${prefix}_models_error`, ''),
+    modelsFetchedAt: await getConfig(`${prefix}_models_fetched_at`, ''),
+    modelsError: await getConfig(`${prefix}_models_error`, ''),
   };
 }
 
@@ -287,15 +288,14 @@ function toPublicSlot(slot: ResolvedSlot): SlotPublicConfig {
   };
 }
 
-export function getRoutingStrategy(): RoutingStrategy {
-  const raw = getConfig('ai_routing_strategy', 'failover');
+export async function getRoutingStrategy(): Promise<RoutingStrategy> {
+  const raw = await getConfig('ai_routing_strategy', 'failover');
   if (raw === 'primary' || raw === 'secondary' || raw === 'round_robin') return raw;
   return 'failover';
 }
 
-function getOrderedReadySlots(preferredSlot?: SlotId): ResolvedSlot[] {
-  const primary = resolveSlot('primary');
-  const secondary = resolveSlot('secondary');
+async function getOrderedReadySlots(preferredSlot?: SlotId): Promise<ResolvedSlot[]> {
+  const [primary, secondary] = await Promise.all([resolveSlot('primary'), resolveSlot('secondary')]);
   const isReady = (s: ResolvedSlot) => Boolean(s.enabled && s.chatUrl && s.apiKey);
 
   if (preferredSlot === 'primary' && isReady(primary)) {
@@ -305,7 +305,7 @@ function getOrderedReadySlots(preferredSlot?: SlotId): ResolvedSlot[] {
     return isReady(primary) ? [secondary, primary] : [secondary];
   }
 
-  const strategy = getRoutingStrategy();
+  const strategy = await getRoutingStrategy();
   if (strategy === 'primary') {
     return isReady(primary) ? [primary] : [];
   }
@@ -321,12 +321,12 @@ function getOrderedReadySlots(preferredSlot?: SlotId): ResolvedSlot[] {
   return [primary, secondary].filter(isReady);
 }
 
-export function getAvailableChatModels(): DiscoveredModel[] {
+export async function getAvailableChatModels(): Promise<DiscoveredModel[]> {
   const models: DiscoveredModel[] = [];
   const seen = new Set<string>();
 
   for (const slotId of ['primary', 'secondary'] as SlotId[]) {
-    const slot = resolveSlot(slotId);
+    const slot = await resolveSlot(slotId);
     if (!slot.enabled || !slot.chatUrl || !slot.apiKey) continue;
     const list = slot.cachedModels.length > 0 ? slot.cachedModels : slot.defaultModel ? [slot.defaultModel] : [];
     for (const modelId of list) {
@@ -343,19 +343,21 @@ export function getAvailableChatModels(): DiscoveredModel[] {
   return models;
 }
 
-export function getAiModelOverride(): string {
-  return getConfig('ai_default_chat_model', '').trim() || getConfig('ai_model', '').trim();
+export async function getAiModelOverride(): Promise<string> {
+  return (await getConfig('ai_default_chat_model', '')).trim() || (await getConfig('ai_model', '')).trim();
 }
 
-export function getAiStatus(): AiStatus {
-  const primary = resolveSlot('primary');
-  const secondary = resolveSlot('secondary');
+export async function getAiStatus(): Promise<AiStatus> {
+  const [primary, secondary, modelOverride, routingStrategy, availableModels] = await Promise.all([
+    resolveSlot('primary'),
+    resolveSlot('secondary'),
+    getAiModelOverride(),
+    getRoutingStrategy(),
+    getAvailableChatModels(),
+  ]);
   const primaryReady = Boolean(primary.enabled && primary.chatUrl && primary.apiKey);
   const secondaryReady = Boolean(secondary.enabled && secondary.chatUrl && secondary.apiKey);
   const activeSlots = (primaryReady ? 1 : 0) + (secondaryReady ? 1 : 0);
-  const modelOverride = getAiModelOverride();
-  const routingStrategy = getRoutingStrategy();
-  const availableModels = getAvailableChatModels();
 
   let modelLabel = 'Auto';
   if (modelOverride) {
@@ -380,45 +382,52 @@ export function getAiStatus(): AiStatus {
     routingStrategy,
     modelOverride,
     modelLabel,
-    allowUserModelSelect: getConfig('ai_allow_user_model_select', 'true') !== 'false',
-    moderationEnabled: getConfig('ai_moderation_enabled', 'true') !== 'false',
+    allowUserModelSelect: (await getConfig('ai_allow_user_model_select', 'true')) !== 'false',
+    moderationEnabled: (await getConfig('ai_moderation_enabled', 'true')) !== 'false',
     availableModels,
-    hourlyLimit: Math.max(1, Math.min(500, Number(getConfig('ai_hourly_limit', '30')) || 30)),
-    monthlyCap: Math.max(0, Number(getConfig('ai_monthly_cap', '2000')) || 0),
-    defaultTemperature: Math.max(0, Math.min(1.5, Number(getConfig('ai_temperature', '0.5')) || 0.5)),
+    hourlyLimit: Math.max(1, Math.min(500, Number(await getConfig('ai_hourly_limit', '30')) || 30)),
+    monthlyCap: Math.max(0, Number(await getConfig('ai_monthly_cap', '2000')) || 0),
+    defaultTemperature: Math.max(0, Math.min(1.5, Number(await getConfig('ai_temperature', '0.5')) || 0.5)),
   };
 }
 
-export function getAdminAiSettings(): AdminAiSettings {
+export async function getAdminAiSettings(): Promise<AdminAiSettings> {
+  const [primary, secondary, routingStrategy, defaultChatModel, availableModels] = await Promise.all([
+    resolveSlot('primary'),
+    resolveSlot('secondary'),
+    getRoutingStrategy(),
+    getAiModelOverride(),
+    getAvailableChatModels(),
+  ]);
   return {
-    primary: toPublicSlot(resolveSlot('primary')),
-    secondary: toPublicSlot(resolveSlot('secondary')),
-    routingStrategy: getRoutingStrategy(),
-    defaultChatModel: getAiModelOverride(),
-    moderationModel: getConfig('ai_moderation_model', '').trim(),
-    moderationEnabled: getConfig('ai_moderation_enabled', 'true') !== 'false',
-    allowUserModelSelect: getConfig('ai_allow_user_model_select', 'true') !== 'false',
-    autoFetchModels: getConfig('ai_auto_fetch_models', 'true') !== 'false',
-    temperature: Math.max(0, Math.min(1.5, Number(getConfig('ai_temperature', '0.5')) || 0.5)),
-    maxTokens: Math.max(128, Math.min(8192, Number(getConfig('ai_max_tokens', '1500')) || 1500)),
-    timeoutSeconds: Math.max(5, Math.min(120, Number(getConfig('ai_timeout_seconds', '25')) || 25)),
-    hourlyLimit: Math.max(1, Math.min(500, Number(getConfig('ai_hourly_limit', '30')) || 30)),
-    monthlyCap: Math.max(0, Number(getConfig('ai_monthly_cap', '2000')) || 0),
-    systemPrompt: getConfig('ai_system_prompt', '').trim(),
-    moderationGuidelines: getConfig('ai_moderation_guidelines', '').trim(),
-    availableModels: getAvailableChatModels(),
+    primary: toPublicSlot(primary),
+    secondary: toPublicSlot(secondary),
+    routingStrategy,
+    defaultChatModel,
+    moderationModel: (await getConfig('ai_moderation_model', '')).trim(),
+    moderationEnabled: (await getConfig('ai_moderation_enabled', 'true')) !== 'false',
+    allowUserModelSelect: (await getConfig('ai_allow_user_model_select', 'true')) !== 'false',
+    autoFetchModels: (await getConfig('ai_auto_fetch_models', 'true')) !== 'false',
+    temperature: Math.max(0, Math.min(1.5, Number(await getConfig('ai_temperature', '0.5')) || 0.5)),
+    maxTokens: Math.max(128, Math.min(8192, Number(await getConfig('ai_max_tokens', '1500')) || 1500)),
+    timeoutSeconds: Math.max(5, Math.min(120, Number(await getConfig('ai_timeout_seconds', '25')) || 25)),
+    hourlyLimit: Math.max(1, Math.min(500, Number(await getConfig('ai_hourly_limit', '30')) || 30)),
+    monthlyCap: Math.max(0, Number(await getConfig('ai_monthly_cap', '2000')) || 0),
+    systemPrompt: (await getConfig('ai_system_prompt', '')).trim(),
+    moderationGuidelines: (await getConfig('ai_moderation_guidelines', '')).trim(),
+    availableModels,
   };
 }
 
-export function isAiConfigured(): boolean {
-  return getOrderedReadySlots().length > 0;
+export async function isAiConfigured(): Promise<boolean> {
+  return (await getOrderedReadySlots()).length > 0;
 }
 
-export function getAiModel(): string {
-  return getAiStatus().modelLabel;
+export async function getAiModel(): Promise<string> {
+  return (await getAiStatus()).modelLabel;
 }
 
-export function saveAdminAiSettings(input: {
+export async function saveAdminAiSettings(input: {
   primary?: {
     enabled?: boolean;
     label?: string;
@@ -448,7 +457,7 @@ export function saveAdminAiSettings(input: {
   monthlyCap?: number;
   systemPrompt?: string;
   moderationGuidelines?: string;
-}): { changedSlots: SlotId[]; error?: string } {
+}): Promise<{ changedSlots: SlotId[]; error?: string }> {
   const changedSlots: SlotId[] = [];
 
   for (const slotId of ['primary', 'secondary'] as SlotId[]) {
@@ -458,15 +467,15 @@ export function saveAdminAiSettings(input: {
     let slotChanged = false;
 
     if (typeof patch.enabled === 'boolean') {
-      setConfig(`${prefix}_enabled`, patch.enabled ? 'true' : 'false');
+      await setConfig(`${prefix}_enabled`, patch.enabled ? 'true' : 'false');
     }
     if (typeof patch.label === 'string' && patch.label.trim()) {
-      setConfig(`${prefix}_label`, patch.label.trim().slice(0, 48));
+      await setConfig(`${prefix}_label`, patch.label.trim().slice(0, 48));
     }
     if (typeof patch.baseUrl === 'string') {
       const urlVal = patch.baseUrl.trim();
       if (urlVal === '') {
-        setConfig(`${prefix}_base_url`, '');
+        await setConfig(`${prefix}_base_url`, '');
         slotChanged = true;
       } else {
         if (!normalizeBaseRoot(urlVal)) {
@@ -475,21 +484,21 @@ export function saveAdminAiSettings(input: {
             error: `Invalid or blocked base URL for ${slotId} endpoint. Use a valid http(s) URL.`,
           };
         }
-        const prev = getConfig(`${prefix}_base_url`, '').trim();
-        setConfig(`${prefix}_base_url`, urlVal);
+        const prev = (await getConfig(`${prefix}_base_url`, '')).trim();
+        await setConfig(`${prefix}_base_url`, urlVal);
         if (prev !== urlVal) slotChanged = true;
       }
     }
     if (patch.clearApiKey) {
-      setConfig(`${prefix}_api_key_enc`, '');
+      await setConfig(`${prefix}_api_key_enc`, '');
       slotChanged = true;
     } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
-      setConfig(`${prefix}_api_key_enc`, encryptSecret(patch.apiKey.trim()));
+      await setConfig(`${prefix}_api_key_enc`, encryptSecret(patch.apiKey.trim()));
       slotChanged = true;
     }
     if (typeof patch.defaultModel === 'string') {
       const m = patch.defaultModel.trim().slice(0, 120);
-      setConfig(`${prefix}_model`, m);
+      await setConfig(`${prefix}_model`, m);
     }
     if (slotChanged) changedSlots.push(slotId);
   }
@@ -500,50 +509,50 @@ export function saveAdminAiSettings(input: {
     input.routingStrategy === 'secondary' ||
     input.routingStrategy === 'round_robin'
   ) {
-    setConfig('ai_routing_strategy', input.routingStrategy);
+    await setConfig('ai_routing_strategy', input.routingStrategy);
   }
   if (typeof input.defaultChatModel === 'string') {
     const val = input.defaultChatModel.trim().slice(0, 120);
-    setConfig('ai_default_chat_model', val);
-    setConfig('ai_model', val);
+    await setConfig('ai_default_chat_model', val);
+    await setConfig('ai_model', val);
   }
   if (typeof input.moderationModel === 'string') {
-    setConfig('ai_moderation_model', input.moderationModel.trim().slice(0, 120));
+    await setConfig('ai_moderation_model', input.moderationModel.trim().slice(0, 120));
   }
   if (typeof input.moderationEnabled === 'boolean') {
-    setConfig('ai_moderation_enabled', input.moderationEnabled ? 'true' : 'false');
+    await setConfig('ai_moderation_enabled', input.moderationEnabled ? 'true' : 'false');
   }
   if (typeof input.allowUserModelSelect === 'boolean') {
-    setConfig('ai_allow_user_model_select', input.allowUserModelSelect ? 'true' : 'false');
+    await setConfig('ai_allow_user_model_select', input.allowUserModelSelect ? 'true' : 'false');
   }
   if (typeof input.autoFetchModels === 'boolean') {
-    setConfig('ai_auto_fetch_models', input.autoFetchModels ? 'true' : 'false');
+    await setConfig('ai_auto_fetch_models', input.autoFetchModels ? 'true' : 'false');
   }
   if (input.temperature !== undefined && Number.isFinite(Number(input.temperature))) {
     const t = Math.max(0, Math.min(1.5, Number(input.temperature)));
-    setConfig('ai_temperature', t.toFixed(2));
+    await setConfig('ai_temperature', t.toFixed(2));
   }
   if (input.maxTokens !== undefined && Number.isFinite(Number(input.maxTokens))) {
     const mt = Math.max(128, Math.min(8192, Math.round(Number(input.maxTokens))));
-    setConfig('ai_max_tokens', String(mt));
+    await setConfig('ai_max_tokens', String(mt));
   }
   if (input.timeoutSeconds !== undefined && Number.isFinite(Number(input.timeoutSeconds))) {
     const ts = Math.max(5, Math.min(120, Math.round(Number(input.timeoutSeconds))));
-    setConfig('ai_timeout_seconds', String(ts));
+    await setConfig('ai_timeout_seconds', String(ts));
   }
   if (input.hourlyLimit !== undefined && Number.isFinite(Number(input.hourlyLimit))) {
     const hl = Math.max(1, Math.min(500, Math.round(Number(input.hourlyLimit))));
-    setConfig('ai_hourly_limit', String(hl));
+    await setConfig('ai_hourly_limit', String(hl));
   }
   if (input.monthlyCap !== undefined && Number.isFinite(Number(input.monthlyCap))) {
     const mc = Math.max(0, Math.min(1000000, Math.round(Number(input.monthlyCap))));
-    setConfig('ai_monthly_cap', String(mc));
+    await setConfig('ai_monthly_cap', String(mc));
   }
   if (typeof input.systemPrompt === 'string') {
-    setConfig('ai_system_prompt', input.systemPrompt.trim().slice(0, 4000));
+    await setConfig('ai_system_prompt', input.systemPrompt.trim().slice(0, 4000));
   }
   if (typeof input.moderationGuidelines === 'string') {
-    setConfig('ai_moderation_guidelines', input.moderationGuidelines.trim().slice(0, 1500));
+    await setConfig('ai_moderation_guidelines', input.moderationGuidelines.trim().slice(0, 1500));
   }
 
   return { changedSlots };
@@ -619,13 +628,13 @@ export async function fetchModelsForSlot(slotId: SlotId): Promise<{
   latencyMs: number;
 }> {
   const prefix = `ai_${slotId}`;
-  const slot = resolveSlot(slotId);
+  const slot = await resolveSlot(slotId);
   const startedAt = Date.now();
   const nowIso = new Date().toISOString();
 
   if (!slot.modelsUrl || !slot.apiKey) {
     const msg = 'Base URL and API key are required to fetch models.';
-    setConfig(`${prefix}_models_error`, msg);
+    await setConfig(`${prefix}_models_error`, msg);
     return { slotId, ok: false, models: slot.cachedModels, error: msg, latencyMs: 0 };
   }
 
@@ -646,36 +655,40 @@ export async function fetchModelsForSlot(slotId: SlotId): Promise<{
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       const msg = `HTTP ${res.status}${errText ? `: ${errText.slice(0, 100)}` : ''}`;
-      setConfig(`${prefix}_models_error`, msg);
-      setConfig(`${prefix}_models_fetched_at`, nowIso);
+      await setConfig(`${prefix}_models_error`, msg);
+      await setConfig(`${prefix}_models_fetched_at`, nowIso);
       return { slotId, ok: false, models: slot.cachedModels, error: msg, latencyMs };
     }
 
     const payload = (await res.json()) as unknown;
     const models = parseModelList(payload);
-    setConfig(`${prefix}_models_cache`, JSON.stringify(models));
-    setConfig(`${prefix}_models_fetched_at`, nowIso);
-    setConfig(`${prefix}_models_error`, models.length === 0 ? 'Endpoint returned an empty model list.' : '');
+    await setConfig(`${prefix}_models_cache`, JSON.stringify(models));
+    await setConfig(`${prefix}_models_fetched_at`, nowIso);
+    await setConfig(`${prefix}_models_error`, models.length === 0 ? 'Endpoint returned an empty model list.' : '');
 
-    // Auto-select first discovered model if no default is set yet
-    if (models.length > 0 && !getConfig(`${prefix}_model`, '').trim() && !process.env[`${slotId === 'primary' ? 'AI_PRIMARY' : 'AI_SECONDARY'}_MODEL`]) {
-      setConfig(`${prefix}_model`, models[0]);
+    if (
+      models.length > 0 &&
+      !(await getConfig(`${prefix}_model`, '')).trim() &&
+      !process.env[`${slotId === 'primary' ? 'AI_PRIMARY' : 'AI_SECONDARY'}_MODEL`]
+    ) {
+      await setConfig(`${prefix}_model`, models[0]);
     }
 
     return { slotId, ok: true, models, latencyMs };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
     const msg = err instanceof Error ? err.message.slice(0, 140) : 'Failed to fetch models.';
-    setConfig(`${prefix}_models_error`, msg);
-    setConfig(`${prefix}_models_fetched_at`, nowIso);
+    await setConfig(`${prefix}_models_error`, msg);
+    await setConfig(`${prefix}_models_fetched_at`, nowIso);
     return { slotId, ok: false, models: slot.cachedModels, error: msg, latencyMs };
   }
 }
 
 export async function fetchAllModels() {
+  const [p, s] = await Promise.all([resolveSlot('primary'), resolveSlot('secondary')]);
   const results = await Promise.all([
-    resolveSlot('primary').modelsUrl && resolveSlot('primary').apiKey ? fetchModelsForSlot('primary') : null,
-    resolveSlot('secondary').modelsUrl && resolveSlot('secondary').apiKey ? fetchModelsForSlot('secondary') : null,
+    p.modelsUrl && p.apiKey ? fetchModelsForSlot('primary') : null,
+    s.modelsUrl && s.apiKey ? fetchModelsForSlot('secondary') : null,
   ]);
   return results.filter(Boolean);
 }
@@ -688,7 +701,7 @@ export async function testSlotConnection(slotId: SlotId): Promise<{
   replyPreview?: string;
   error?: string;
 }> {
-  const slot = resolveSlot(slotId);
+  const slot = await resolveSlot(slotId);
   if (!slot.chatUrl || !slot.apiKey) {
     return { ok: false, latencyMs: 0, modelsCount: 0, modelUsed: '', error: 'Endpoint URL and API key are not configured.' };
   }
@@ -728,100 +741,95 @@ export function getCurrentMonthKey(): string {
   return `${y}-${m}`;
 }
 
-export function getMonthlyUsageCount(): number {
+export async function getMonthlyUsageCount(): Promise<number> {
   const monthKey = getCurrentMonthKey();
-  const row = db
-    .prepare('SELECT COUNT(*) as cnt FROM ai_usage_log WHERE month_key = ?')
-    .get(monthKey) as { cnt: number };
-  return row.cnt;
+  const row = await dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM ai_usage_log WHERE month_key = ?', [monthKey]);
+  return Number(row?.cnt ?? 0);
 }
 
-export function getAiUsageStats(): AiUsageStats {
+export async function getAiUsageStats(): Promise<AiUsageStats> {
   const monthKey = getCurrentMonthKey();
-  const totals = db
-    .prepare(
-      `SELECT
-         COUNT(*) as total,
-         SUM(CASE WHEN kind = 'chat' THEN 1 ELSE 0 END) as chatCount,
-         SUM(CASE WHEN kind = 'moderation' THEN 1 ELSE 0 END) as modCount,
-         COALESCE(SUM(tokens_used), 0) as totalTokens,
-         COALESCE(AVG(NULLIF(latency_ms, 0)), 0) as avgLatency
-       FROM ai_usage_log WHERE month_key = ?`
-    )
-    .get(monthKey) as {
-      total: number;
-      chatCount: number | null;
-      modCount: number | null;
-      totalTokens: number;
-      avgLatency: number;
-    };
+  const totals = await dbGet<{
+    total: number;
+    chatCount: number | null;
+    modCount: number | null;
+    totalTokens: number;
+    avgLatency: number;
+  }>(
+    `SELECT
+       COUNT(*) as total,
+       SUM(CASE WHEN kind = 'chat' THEN 1 ELSE 0 END) as chatCount,
+       SUM(CASE WHEN kind = 'moderation' THEN 1 ELSE 0 END) as modCount,
+       COALESCE(SUM(tokens_used), 0) as totalTokens,
+       COALESCE(AVG(NULLIF(latency_ms, 0)), 0) as avgLatency
+     FROM ai_usage_log WHERE month_key = ?`,
+    [monthKey]
+  );
 
-  const bySlot = db
-    .prepare(
-      `SELECT COALESCE(NULLIF(slot_id, ''), 'unspecified') as slotId, COUNT(*) as count, COALESCE(SUM(tokens_used), 0) as tokens
-       FROM ai_usage_log WHERE month_key = ? GROUP BY slotId`
-    )
-    .all(monthKey) as Array<{ slotId: string; count: number; tokens: number }>;
+  const bySlot = await dbAll<{ slotId: string; count: number; tokens: number }>(
+    `SELECT COALESCE(NULLIF(slot_id, ''), 'unspecified') as slotId, COUNT(*) as count, COALESCE(SUM(tokens_used), 0) as tokens
+     FROM ai_usage_log WHERE month_key = ? GROUP BY slotId`,
+    [monthKey]
+  );
 
   return {
-    monthlyUsed: totals.total || 0,
-    monthlyCap: Math.max(0, Number(getConfig('ai_monthly_cap', '2000')) || 0),
-    chatCount: totals.chatCount || 0,
-    moderationCount: totals.modCount || 0,
-    totalTokens: totals.totalTokens || 0,
-    avgLatencyMs: Math.round(totals.avgLatency || 0),
+    monthlyUsed: Number(totals?.total || 0),
+    monthlyCap: Math.max(0, Number(await getConfig('ai_monthly_cap', '2000')) || 0),
+    chatCount: Number(totals?.chatCount || 0),
+    moderationCount: Number(totals?.modCount || 0),
+    totalTokens: Number(totals?.totalTokens || 0),
+    avgLatencyMs: Math.round(Number(totals?.avgLatency || 0)),
     bySlot,
   };
 }
 
-export function getRecentAiLogs(limit = 12) {
-  return db
-    .prepare(
-      `SELECT id, kind, slot_id as slotId, model_used as modelUsed, tokens_used as tokensUsed,
-              latency_ms as latencyMs, status, created_at as createdAt
-       FROM ai_usage_log
-       ORDER BY id DESC
-       LIMIT ?`
-    )
-    .all(Math.max(1, Math.min(50, limit)));
+export async function getRecentAiLogs(limit = 12) {
+  return dbAll(
+    `SELECT id, kind, slot_id as slotId, model_used as modelUsed, tokens_used as tokensUsed,
+            latency_ms as latencyMs, status, created_at as createdAt
+     FROM ai_usage_log
+     ORDER BY id DESC
+     LIMIT ?`,
+    [Math.max(1, Math.min(50, limit))]
+  );
 }
 
-export function clearModelCaches(): void {
+export async function clearModelCaches(): Promise<void> {
   for (const slotId of ['primary', 'secondary'] as SlotId[]) {
-    setConfig(`ai_${slotId}_models_cache`, '[]');
-    setConfig(`ai_${slotId}_models_fetched_at`, '');
-    setConfig(`ai_${slotId}_models_error`, '');
+    await setConfig(`ai_${slotId}_models_cache`, '[]');
+    await setConfig(`ai_${slotId}_models_fetched_at`, '');
+    await setConfig(`ai_${slotId}_models_error`, '');
   }
 }
 
-export function getHourlyChatCount(userId: number): number {
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) as cnt FROM ai_usage_log
-       WHERE user_id = ? AND kind = 'chat'
-       AND datetime(created_at) >= datetime('now', '-1 hour')`
-    )
-    .get(userId) as { cnt: number };
-  return row.cnt;
+export async function getHourlyChatCount(userId: number): Promise<number> {
+  const row = await dbGet<{ cnt: number }>(
+    `SELECT COUNT(*) as cnt FROM ai_usage_log
+     WHERE user_id = ? AND kind = 'chat'
+     AND datetime(created_at) >= datetime('now', '-1 hour')`,
+    [userId]
+  );
+  return Number(row?.cnt ?? 0);
 }
 
-function recordAiUsage(
+async function recordAiUsage(
   userId: number | null,
   kind: 'chat' | 'moderation',
   meta?: { slotId?: string; modelUsed?: string; tokensUsed?: number; latencyMs?: number; status?: string }
-): void {
-  db.prepare(
+): Promise<void> {
+  await dbRun(
     `INSERT INTO ai_usage_log (user_id, kind, slot_id, model_used, tokens_used, latency_ms, status, month_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    userId,
-    kind,
-    meta?.slotId || '',
-    meta?.modelUsed || '',
-    meta?.tokensUsed || 0,
-    meta?.latencyMs || 0,
-    meta?.status || 'ok',
-    getCurrentMonthKey()
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      userId,
+      kind,
+      meta?.slotId || '',
+      meta?.modelUsed || '',
+      meta?.tokensUsed || 0,
+      meta?.latencyMs || 0,
+      meta?.status || 'ok',
+      getCurrentMonthKey(),
+    ]
   );
 }
 
@@ -949,7 +957,7 @@ async function callWithFailover(
   }
 ): Promise<{ text: string; tokens: number; modelUsed: string; slotId: SlotId; slotLabel: string; latencyMs: number }> {
   const parsed = parseModelSelection(opts.modelSelection);
-  const slots = getOrderedReadySlots(parsed.slotId);
+  const slots = await getOrderedReadySlots(parsed.slotId);
   if (slots.length === 0) {
     const err = new Error('NO_AI_CONFIGURED');
     (err as Error & { code?: string }).code = 'NO_AI_CONFIGURED';
@@ -1014,30 +1022,30 @@ export async function moderateText(
     return { decision: 'block', reason: 'Text cannot be empty.' };
   }
 
-  if (getConfig('ai_moderation_enabled', 'true') === 'false') {
+  if ((await getConfig('ai_moderation_enabled', 'true')) === 'false') {
     return {
       decision: 'pending',
       reason: 'Automated moderation is paused in Admin settings. Saved for manual review.',
     };
   }
 
-  const cap = Math.max(0, Number(getConfig('ai_monthly_cap', '2000')) || 0);
-  if (cap > 0 && getMonthlyUsageCount() >= cap) {
+  const cap = Math.max(0, Number(await getConfig('ai_monthly_cap', '2000')) || 0);
+  if (cap > 0 && (await getMonthlyUsageCount()) >= cap) {
     return {
       decision: 'pending',
       reason: 'Monthly AI cap reached. Saved as pending for Admin review.',
     };
   }
 
-  if (!isAiConfigured()) {
+  if (!(await isAiConfigured())) {
     return {
       decision: 'pending',
       reason: 'Server AI endpoints are not configured yet. Saved as pending for Admin review.',
     };
   }
 
-  const extraRules = getConfig('ai_moderation_guidelines', '').trim();
-  const moderationModel = getConfig('ai_moderation_model', '').trim() || undefined;
+  const extraRules = (await getConfig('ai_moderation_guidelines', '')).trim();
+  const moderationModel = (await getConfig('ai_moderation_model', '')).trim() || undefined;
 
   try {
     const res = await callWithFailover(
@@ -1059,13 +1067,13 @@ export async function moderateText(
       {
         modelSelection: moderationModel,
         temperature: 0.1,
-        timeoutMs: Math.min(20000, (Number(getConfig('ai_timeout_seconds', '25')) || 25) * 1000),
+        timeoutMs: Math.min(20000, (Number(await getConfig('ai_timeout_seconds', '25')) || 25) * 1000),
         maxTokens: 160,
         jsonMode: true,
       }
     );
 
-    recordAiUsage(userId, 'moderation', {
+    await recordAiUsage(userId, 'moderation', {
       slotId: res.slotId,
       modelUsed: res.modelUsed,
       tokensUsed: res.tokens,
@@ -1125,30 +1133,30 @@ export async function runResearchChat(
     return { error: 'Please enter a message.', status: 400 };
   }
 
-  const hourlyLimit = Math.max(1, Math.min(500, Number(getConfig('ai_hourly_limit', '30')) || 30));
-  if (getHourlyChatCount(userId) >= hourlyLimit) {
+  const hourlyLimit = Math.max(1, Math.min(500, Number(await getConfig('ai_hourly_limit', '30')) || 30));
+  if ((await getHourlyChatCount(userId)) >= hourlyLimit) {
     return {
       error: `Hourly limit reached (${hourlyLimit} messages per hour). Try again shortly.`,
       status: 429,
     };
   }
 
-  const cap = Math.max(0, Number(getConfig('ai_monthly_cap', '2000')) || 0);
-  if (cap > 0 && getMonthlyUsageCount() >= cap) {
+  const cap = Math.max(0, Number(await getConfig('ai_monthly_cap', '2000')) || 0);
+  if (cap > 0 && (await getMonthlyUsageCount()) >= cap) {
     return {
       error: `Monthly team AI cap (${cap} calls) has been reached. An Admin can adjust the cap.`,
       status: 429,
     };
   }
 
-  if (!isAiConfigured()) {
+  if (!(await isAiConfigured())) {
     return {
       error: 'No server AI endpoints are configured yet. An Admin can configure them in the Admin Console.',
       status: 503,
     };
   }
 
-  const baseSystem = getConfig('ai_system_prompt', '').trim() || DEFAULT_SYSTEM_PROMPT;
+  const baseSystem = (await getConfig('ai_system_prompt', '')).trim() || DEFAULT_SYSTEM_PROMPT;
   const modeAddendum = MODE_INSTRUCTIONS[options?.mode || 'general'] || '';
   const systemParts = [baseSystem];
   if (modeAddendum) systemParts.push(modeAddendum);
@@ -1156,14 +1164,14 @@ export async function runResearchChat(
     systemParts.push(`Active hackathon context:\n${options.hackathonContext}`);
   }
 
-  const allowSelect = getConfig('ai_allow_user_model_select', 'true') !== 'false';
-  const requestedModel = allowSelect && options?.modelSelection ? options.modelSelection : getAiModelOverride() || undefined;
+  const allowSelect = (await getConfig('ai_allow_user_model_select', 'true')) !== 'false';
+  const requestedModel = allowSelect && options?.modelSelection ? options.modelSelection : (await getAiModelOverride()) || undefined;
   const temperature =
     typeof options?.temperature === 'number' && Number.isFinite(options.temperature)
       ? Math.max(0, Math.min(1.5, options.temperature))
-      : Math.max(0, Math.min(1.5, Number(getConfig('ai_temperature', '0.5')) || 0.5));
-  const maxTokens = Math.max(128, Math.min(8192, Number(getConfig('ai_max_tokens', '1500')) || 1500));
-  const timeoutMs = Math.max(5, Math.min(120, Number(getConfig('ai_timeout_seconds', '25')) || 25)) * 1000;
+      : Math.max(0, Math.min(1.5, Number(await getConfig('ai_temperature', '0.5')) || 0.5));
+  const maxTokens = Math.max(128, Math.min(8192, Number(await getConfig('ai_max_tokens', '1500')) || 1500));
+  const timeoutMs = Math.max(5, Math.min(120, Number(await getConfig('ai_timeout_seconds', '25')) || 25)) * 1000;
 
   try {
     const messages: ChatCompletionMessage[] = [
@@ -1182,7 +1190,7 @@ export async function runResearchChat(
       timeoutMs,
     });
 
-    recordAiUsage(userId, 'chat', {
+    await recordAiUsage(userId, 'chat', {
       slotId: res.slotId,
       modelUsed: res.modelUsed,
       tokensUsed: res.tokens,
@@ -1216,10 +1224,12 @@ export async function runResearchChat(
 }
 
 export function maybeAutoFetchModelsOnStartup(): void {
-  if (getConfig('ai_auto_fetch_models', 'true') === 'false') return;
-  setTimeout(() => {
-    fetchAllModels().catch((err) => {
+  setTimeout(async () => {
+    try {
+      if ((await getConfig('ai_auto_fetch_models', 'true')) === 'false') return;
+      await fetchAllModels();
+    } catch (err) {
       console.error('[AI model auto-fetch error]', err instanceof Error ? err.message : err);
-    });
+    }
   }, 1500);
 }

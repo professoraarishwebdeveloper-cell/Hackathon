@@ -1,27 +1,57 @@
-import Database from 'better-sqlite3';
+import { createClient, type Client, type InValue, type Transaction } from '@libsql/client/web';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-const dataDir = path.resolve(process.env.DATA_DIR?.trim() || path.join(process.cwd(), 'data'));
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+export type SqlParams = unknown[] | Record<string, unknown>;
+
+export interface RunResult {
+  changes: number;
+  lastInsertRowid: number;
 }
 
-const dbPath = path.join(dataDir, 'hackcrew.db');
-export const db = new Database(dbPath);
+export interface DbExecutor {
+  get<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T[]>;
+  run(sql: string, params?: SqlParams): Promise<RunResult>;
+  exec(sql: string): Promise<void>;
+}
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 5000');
+interface SqliteStatement {
+  get(...args: unknown[]): unknown;
+  all(...args: unknown[]): unknown[];
+  run(...args: unknown[]): { changes: number; lastInsertRowid: number | bigint };
+}
+
+interface SqliteInstance {
+  pragma(str: string): unknown;
+  exec(sql: string): unknown;
+  prepare(sql: string): SqliteStatement;
+}
+
+const isVercel = Boolean(process.env.VERCEL);
+const tursoUrl = (process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || '').trim();
+const tursoToken = (process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN || '').trim();
+export const isRemoteDb = Boolean(tursoUrl);
+
+const dataDir = path.resolve(process.env.DATA_DIR?.trim() || path.join(process.cwd(), 'data'));
 
 function loadMasterKey(): Buffer {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
   if (envSecret.length >= 16) {
     return crypto.createHash('sha256').update(envSecret).digest();
   }
-  const secretFile = path.join(dataDir, '.secret');
+  if (isVercel || isRemoteDb) {
+    if (isVercel) {
+      console.warn('[HackCrew] SESSION_SECRET is not set. Set SESSION_SECRET (>=16 chars) so encrypted AI keys persist across deployments.');
+    }
+    return crypto.createHash('sha256').update(crypto.randomBytes(32)).digest();
+  }
   try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const secretFile = path.join(dataDir, '.secret');
     if (fs.existsSync(secretFile)) {
       const stored = fs.readFileSync(secretFile, 'utf8').trim();
       if (stored.length >= 32) {
@@ -32,7 +62,7 @@ function loadMasterKey(): Buffer {
     fs.writeFileSync(secretFile, generated, { mode: 0o600 });
     return crypto.createHash('sha256').update(generated).digest();
   } catch {
-    return crypto.createHash('sha256').update('hackcrew-ephemeral-' + process.pid).digest();
+    return crypto.createHash('sha256').update(crypto.randomBytes(32)).digest();
   }
 }
 
@@ -64,8 +94,209 @@ export function decryptSecret(encoded: string): string {
   }
 }
 
-export function initSchema(): void {
-  db.exec(`
+let libsqlClient: Client | null = null;
+let sqliteDb: SqliteInstance | null = null;
+let backendInitPromise: Promise<void> | null = null;
+let localTxQueue: Promise<unknown> = Promise.resolve();
+
+function normalizeLibsqlVal(v: unknown): InValue {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint') return v;
+  if (v instanceof Uint8Array || v instanceof ArrayBuffer) return v;
+  return String(v);
+}
+
+function normalizeLibsqlArgs(params?: SqlParams): InValue[] | Record<string, InValue> {
+  if (!params) return [];
+  if (Array.isArray(params)) return params.map(normalizeLibsqlVal);
+  const out: Record<string, InValue> = {};
+  for (const [k, v] of Object.entries(params)) {
+    out[k] = normalizeLibsqlVal(v);
+  }
+  return out;
+}
+
+function normalizeSqliteArgs(params?: SqlParams): unknown[] {
+  if (!params) return [];
+  if (Array.isArray(params)) {
+    return params.map((v) => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v));
+  }
+  return [params];
+}
+
+function rowToObject<T>(columns: string[], row: Record<string, unknown>): T {
+  const obj: Record<string, unknown> = {};
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i];
+    const val = row[col];
+    obj[col] = typeof val === 'bigint' ? Number(val) : val;
+  }
+  return obj as T;
+}
+
+function normalizeSqliteRow<T>(row: unknown): T | undefined {
+  if (!row || typeof row !== 'object') return undefined;
+  return row as T;
+}
+
+async function ensureBackend(): Promise<void> {
+  if (libsqlClient || sqliteDb) return;
+  if (!backendInitPromise) {
+    backendInitPromise = (async () => {
+      if (isRemoteDb) {
+        libsqlClient = createClient({
+          url: tursoUrl,
+          authToken: tursoToken || undefined,
+        });
+        await libsqlClient.execute('PRAGMA foreign_keys = ON');
+        return;
+      }
+
+      if (isVercel) {
+        throw new Error(
+          'Database is not configured for Vercel. Add TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, and SESSION_SECRET in Vercel Project Settings -> Environment Variables, then redeploy.'
+        );
+      }
+
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+      const dbPath = path.join(dataDir, 'hackcrew.db');
+      const pkg = 'better-sqlite3';
+      const mod = await import(/* @vite-ignore */ pkg);
+      const DatabaseCtor = mod.default || mod;
+      const instance: SqliteInstance = new DatabaseCtor(dbPath);
+      instance.pragma('journal_mode = WAL');
+      instance.pragma('foreign_keys = ON');
+      instance.pragma('busy_timeout = 5000');
+      sqliteDb = instance;
+    })().catch((err) => {
+      backendInitPromise = null;
+      throw err;
+    });
+  }
+  await backendInitPromise;
+}
+
+function makeLibsqlExecutor(runner: Client | Transaction): DbExecutor {
+  return {
+    async get<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T | undefined> {
+      const rs = await runner.execute({ sql, args: normalizeLibsqlArgs(params) });
+      if (!rs.rows.length) return undefined;
+      return rowToObject<T>(rs.columns, rs.rows[0] as unknown as Record<string, unknown>);
+    },
+    async all<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T[]> {
+      const rs = await runner.execute({ sql, args: normalizeLibsqlArgs(params) });
+      return rs.rows.map((r) => rowToObject<T>(rs.columns, r as unknown as Record<string, unknown>));
+    },
+    async run(sql: string, params?: SqlParams): Promise<RunResult> {
+      const rs = await runner.execute({ sql, args: normalizeLibsqlArgs(params) });
+      return {
+        changes: Number(rs.rowsAffected ?? 0),
+        lastInsertRowid: Number(rs.lastInsertRowid ?? 0),
+      };
+    },
+    async exec(sql: string): Promise<void> {
+      if ('executeMultiple' in runner && typeof runner.executeMultiple === 'function') {
+        await runner.executeMultiple(sql);
+      } else {
+        await runner.execute(sql);
+      }
+    },
+  };
+}
+
+function makeSqliteExecutor(instance: SqliteInstance): DbExecutor {
+  return {
+    async get<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T | undefined> {
+      const stmt = instance.prepare(sql);
+      return normalizeSqliteRow<T>(stmt.get(...normalizeSqliteArgs(params)));
+    },
+    async all<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T[]> {
+      const stmt = instance.prepare(sql);
+      return stmt.all(...normalizeSqliteArgs(params)) as T[];
+    },
+    async run(sql: string, params?: SqlParams): Promise<RunResult> {
+      const stmt = instance.prepare(sql);
+      const info = stmt.run(...normalizeSqliteArgs(params));
+      return {
+        changes: Number(info.changes ?? 0),
+        lastInsertRowid: Number(info.lastInsertRowid ?? 0),
+      };
+    },
+    async exec(sql: string): Promise<void> {
+      instance.exec(sql);
+    },
+  };
+}
+
+export async function dbGet<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T | undefined> {
+  await ensureBackend();
+  if (libsqlClient) return makeLibsqlExecutor(libsqlClient).get<T>(sql, params);
+  return makeSqliteExecutor(sqliteDb!).get<T>(sql, params);
+}
+
+export async function dbAll<T = Record<string, unknown>>(sql: string, params?: SqlParams): Promise<T[]> {
+  await ensureBackend();
+  if (libsqlClient) return makeLibsqlExecutor(libsqlClient).all<T>(sql, params);
+  return makeSqliteExecutor(sqliteDb!).all<T>(sql, params);
+}
+
+export async function dbRun(sql: string, params?: SqlParams): Promise<RunResult> {
+  await ensureBackend();
+  if (libsqlClient) return makeLibsqlExecutor(libsqlClient).run(sql, params);
+  return makeSqliteExecutor(sqliteDb!).run(sql, params);
+}
+
+export async function dbExec(sql: string): Promise<void> {
+  await ensureBackend();
+  if (libsqlClient) return makeLibsqlExecutor(libsqlClient).exec(sql);
+  return makeSqliteExecutor(sqliteDb!).exec(sql);
+}
+
+export async function dbTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+  await ensureBackend();
+  if (libsqlClient) {
+    const tx = await libsqlClient.transaction('write');
+    try {
+      const result = await fn(makeLibsqlExecutor(tx));
+      await tx.commit();
+      return result;
+    } catch (err) {
+      try {
+        await tx.rollback();
+      } catch {
+        // ignore rollback error after failed transaction
+      }
+      throw err;
+    }
+  }
+
+  const instance = sqliteDb!;
+  const runSerialized = async (): Promise<T> => {
+    instance.exec('BEGIN IMMEDIATE');
+    try {
+      const result = await fn(makeSqliteExecutor(instance));
+      instance.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        instance.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  };
+
+  const next = localTxQueue.then(runSerialized, runSerialized);
+  localTxQueue = next.catch(() => {});
+  return next;
+}
+
+export async function initSchema(): Promise<void> {
+  await dbExec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       display_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -366,58 +597,59 @@ export function initSchema(): void {
   `);
 
   // Safe additive migration for existing DBs
-  const hackCols = db.prepare(`PRAGMA table_info(hackathons)`).all() as Array<{ name: string }>;
+  const hackCols = await dbAll<{ name: string }>('PRAGMA table_info(hackathons)');
   if (!hackCols.some((c) => c.name === 'participant_count')) {
-    db.exec('ALTER TABLE hackathons ADD COLUMN participant_count INTEGER');
+    await dbExec('ALTER TABLE hackathons ADD COLUMN participant_count INTEGER');
   }
 
-  const chatCols = db.prepare(`PRAGMA table_info(ai_chat_messages)`).all() as Array<{ name: string }>;
+  const chatCols = await dbAll<{ name: string }>('PRAGMA table_info(ai_chat_messages)');
   if (!chatCols.some((c) => c.name === 'thread_id')) {
-    db.exec('ALTER TABLE ai_chat_messages ADD COLUMN thread_id INTEGER REFERENCES ai_chat_threads(id) ON DELETE CASCADE');
+    await dbExec('ALTER TABLE ai_chat_messages ADD COLUMN thread_id INTEGER REFERENCES ai_chat_threads(id) ON DELETE CASCADE');
   }
   if (!chatCols.some((c) => c.name === 'model_used')) {
-    db.exec("ALTER TABLE ai_chat_messages ADD COLUMN model_used TEXT NOT NULL DEFAULT ''");
+    await dbExec("ALTER TABLE ai_chat_messages ADD COLUMN model_used TEXT NOT NULL DEFAULT ''");
   }
   if (!chatCols.some((c) => c.name === 'slot_used')) {
-    db.exec("ALTER TABLE ai_chat_messages ADD COLUMN slot_used TEXT NOT NULL DEFAULT ''");
+    await dbExec("ALTER TABLE ai_chat_messages ADD COLUMN slot_used TEXT NOT NULL DEFAULT ''");
   }
   if (!chatCols.some((c) => c.name === 'latency_ms')) {
-    db.exec('ALTER TABLE ai_chat_messages ADD COLUMN latency_ms INTEGER');
+    await dbExec('ALTER TABLE ai_chat_messages ADD COLUMN latency_ms INTEGER');
   }
   if (!chatCols.some((c) => c.name === 'tokens_used')) {
-    db.exec('ALTER TABLE ai_chat_messages ADD COLUMN tokens_used INTEGER');
+    await dbExec('ALTER TABLE ai_chat_messages ADD COLUMN tokens_used INTEGER');
   }
-  db.exec('CREATE INDEX IF NOT EXISTS idx_ai_messages_thread ON ai_chat_messages(thread_id, id)');
+  await dbExec('CREATE INDEX IF NOT EXISTS idx_ai_messages_thread ON ai_chat_messages(thread_id, id)');
 
-  const usageCols = db.prepare(`PRAGMA table_info(ai_usage_log)`).all() as Array<{ name: string }>;
+  const usageCols = await dbAll<{ name: string }>('PRAGMA table_info(ai_usage_log)');
   if (!usageCols.some((c) => c.name === 'slot_id')) {
-    db.exec("ALTER TABLE ai_usage_log ADD COLUMN slot_id TEXT NOT NULL DEFAULT ''");
+    await dbExec("ALTER TABLE ai_usage_log ADD COLUMN slot_id TEXT NOT NULL DEFAULT ''");
   }
   if (!usageCols.some((c) => c.name === 'model_used')) {
-    db.exec("ALTER TABLE ai_usage_log ADD COLUMN model_used TEXT NOT NULL DEFAULT ''");
+    await dbExec("ALTER TABLE ai_usage_log ADD COLUMN model_used TEXT NOT NULL DEFAULT ''");
   }
   if (!usageCols.some((c) => c.name === 'tokens_used')) {
-    db.exec('ALTER TABLE ai_usage_log ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0');
+    await dbExec('ALTER TABLE ai_usage_log ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0');
   }
   if (!usageCols.some((c) => c.name === 'latency_ms')) {
-    db.exec('ALTER TABLE ai_usage_log ADD COLUMN latency_ms INTEGER NOT NULL DEFAULT 0');
+    await dbExec('ALTER TABLE ai_usage_log ADD COLUMN latency_ms INTEGER NOT NULL DEFAULT 0');
   }
   if (!usageCols.some((c) => c.name === 'status')) {
-    db.exec("ALTER TABLE ai_usage_log ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'");
+    await dbExec("ALTER TABLE ai_usage_log ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'");
   }
 
   // Migrate any legacy orphan chat messages into a default thread per user
-  const orphanUsers = db
-    .prepare('SELECT DISTINCT user_id FROM ai_chat_messages WHERE thread_id IS NULL')
-    .all() as Array<{ user_id: number }>;
+  const orphanUsers = await dbAll<{ user_id: number }>(
+    'SELECT DISTINCT user_id FROM ai_chat_messages WHERE thread_id IS NULL'
+  );
   for (const row of orphanUsers) {
-    const info = db
-      .prepare("INSERT INTO ai_chat_threads (user_id, title, mode) VALUES (?, 'Previous chat', 'general')")
-      .run(row.user_id);
-    db.prepare('UPDATE ai_chat_messages SET thread_id = ? WHERE user_id = ? AND thread_id IS NULL').run(
-      Number(info.lastInsertRowid),
-      row.user_id
+    const info = await dbRun(
+      "INSERT INTO ai_chat_threads (user_id, title, mode) VALUES (?, 'Previous chat', 'general')",
+      [row.user_id]
     );
+    await dbRun('UPDATE ai_chat_messages SET thread_id = ? WHERE user_id = ? AND thread_id IS NULL', [
+      info.lastInsertRowid,
+      row.user_id,
+    ]);
   }
 
   // Seed default configuration values (idempotent, never loads demo data!)
@@ -466,39 +698,41 @@ export function initSchema(): void {
     selected_team_name: '',
   };
 
-  const insertCfg = db.prepare('INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(defaults)) {
-    insertCfg.run(k, v);
+    await dbRun('INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)', [k, v]);
   }
 
   // Upgrade legacy generic prompt to CrewPilot if untouched
-  db.prepare(
+  await dbRun(
     `UPDATE config SET value = REPLACE(value, 'the HackCrew workspace assistant', 'CrewPilot, the HackCrew workspace assistant')
-     WHERE key = 'ai_system_prompt' AND value LIKE '%the HackCrew workspace assistant%'`
-  ).run();
-
-  const insertTimer = db.prepare(
-    'INSERT OR IGNORE INTO timers (name, duration_seconds, remaining_seconds, is_running, ends_at) VALUES (?, ?, ?, 0, NULL)'
+     WHERE key = 'ai_system_prompt' AND value LIKE '%the HackCrew workspace assistant%' AND value NOT LIKE '%CrewPilot%'`
   );
-  insertTimer.run('focus', 25 * 60, 25 * 60);
-  insertTimer.run('pitch', 3 * 60, 3 * 60);
+
+  await dbRun(
+    'INSERT OR IGNORE INTO timers (name, duration_seconds, remaining_seconds, is_running, ends_at) VALUES (?, ?, ?, 0, NULL)',
+    ['focus', 25 * 60, 25 * 60]
+  );
+  await dbRun(
+    'INSERT OR IGNORE INTO timers (name, duration_seconds, remaining_seconds, is_running, ends_at) VALUES (?, ?, ?, 0, NULL)',
+    ['pitch', 3 * 60, 3 * 60]
+  );
 }
 
-export function getConfig(key: string, fallback = ''): string {
-  const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined;
+export async function getConfig(key: string, fallback = ''): Promise<string> {
+  const row = await dbGet<{ value: string }>('SELECT value FROM config WHERE key = ?', [key]);
   return row ? row.value : fallback;
 }
 
-export function setConfig(key: string, value: string): void {
-  db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
-    key,
-    value
+export async function setConfig(key: string, value: string): Promise<void> {
+  await dbRun(
+    'INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    [key, value]
   );
 }
 
-export function getJsonConfig<T>(key: string, fallback: T): T {
+export async function getJsonConfig<T>(key: string, fallback: T): Promise<T> {
   try {
-    const raw = getConfig(key, '');
+    const raw = await getConfig(key, '');
     if (!raw) return fallback;
     return JSON.parse(raw) as T;
   } catch {
@@ -510,37 +744,50 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function logActivity(actorName: string, message: string, userId?: number | null, hackathonId?: number | null, isDemo = 0): void {
-  db.prepare(
-    'INSERT INTO activity_log (user_id, actor_name, hackathon_id, message, is_demo) VALUES (?, ?, ?, ?, ?)'
-  ).run(userId ?? null, actorName, hackathonId ?? null, message, isDemo);
+export async function logActivity(
+  actorName: string,
+  message: string,
+  userId?: number | null,
+  hackathonId?: number | null,
+  isDemo = 0
+): Promise<void> {
+  await dbRun(
+    'INSERT INTO activity_log (user_id, actor_name, hackathon_id, message, is_demo) VALUES (?, ?, ?, ?, ?)',
+    [userId ?? null, actorName, hackathonId ?? null, message, isDemo]
+  );
 }
 
-export function pushNotification(
+export async function pushNotification(
   userId: number,
   kind: string,
   title: string,
   body: string,
   linkTab: string,
   refKey?: string
-): void {
+): Promise<void> {
   if (refKey) {
-    db.prepare(
-      'INSERT OR IGNORE INTO notifications (user_id, kind, title, body, link_tab, ref_key) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(userId, kind, title, body, linkTab, refKey);
+    await dbRun(
+      'INSERT OR IGNORE INTO notifications (user_id, kind, title, body, link_tab, ref_key) VALUES (?, ?, ?, ?, ?, ?)',
+      [userId, kind, title, body, linkTab, refKey]
+    );
   } else {
-    db.prepare(
-      'INSERT INTO notifications (user_id, kind, title, body, link_tab, ref_key) VALUES (?, ?, ?, ?, ?, NULL)'
-    ).run(userId, kind, title, body, linkTab);
+    await dbRun(
+      'INSERT INTO notifications (user_id, kind, title, body, link_tab, ref_key) VALUES (?, ?, ?, ?, ?, NULL)',
+      [userId, kind, title, body, linkTab]
+    );
   }
 }
 
-export function isMajorHackathon(organiser: string, prizeAmount: number | null, isMajorOverride: number | null): boolean {
+export async function isMajorHackathon(
+  organiser: string,
+  prizeAmount: number | null,
+  isMajorOverride: number | null
+): Promise<boolean> {
   if (isMajorOverride === 1) return true;
   if (isMajorOverride === 0) return false;
-  const threshold = Number(getConfig('prize_threshold', '10000')) || 10000;
+  const threshold = Number(await getConfig('prize_threshold', '10000')) || 10000;
   if (prizeAmount !== null && prizeAmount >= threshold) return true;
-  const list = getJsonConfig<string[]>('major_organisers', ['Major League Hacking', 'MLH']);
+  const list = await getJsonConfig<string[]>('major_organisers', ['Major League Hacking', 'MLH']);
   const orgLower = organiser.toLowerCase();
   return list.some((entry) => entry.trim() && orgLower.includes(entry.trim().toLowerCase()));
 }

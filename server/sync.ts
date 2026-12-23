@@ -1,10 +1,10 @@
-import { db, getConfig, getJsonConfig, setConfig } from './db.ts';
-import { mlhAdapter } from './adapters/mlh.ts';
-import { devpostAdapter } from './adapters/devpost.ts';
-import { devfolioAdapter } from './adapters/devfolio.ts';
-import { unstopAdapter } from './adapters/unstop.ts';
-import { isSafeHttpUrl } from './adapters/shared.ts';
-import type { AdapterEvent, HackathonSourceAdapter, SyncSourceDiagnostic } from './adapters/types.ts';
+import { dbTransaction, getConfig, getJsonConfig, setConfig } from './db';
+import { mlhAdapter } from './adapters/mlh';
+import { devpostAdapter } from './adapters/devpost';
+import { devfolioAdapter } from './adapters/devfolio';
+import { unstopAdapter } from './adapters/unstop';
+import { isSafeHttpUrl } from './adapters/shared';
+import type { AdapterEvent, HackathonSourceAdapter, SyncSourceDiagnostic } from './adapters/types';
 
 export { isSafeHttpUrl };
 export type { SyncSourceDiagnostic };
@@ -56,8 +56,6 @@ export function getFeedSourcesInfo(): FeedSourceInfo[] {
   ];
 }
 
-// Ordered adapter list — zero aggregator sites.
-// Required: MLH, Devpost. Optional (skipped cleanly if blocked/unavailable): Devfolio, Unstop.
 const ADAPTERS: HackathonSourceAdapter[] = [
   mlhAdapter,
   devpostAdapter,
@@ -78,20 +76,20 @@ export async function runHackathonSync(): Promise<{
 }> {
   if (syncInFlight) {
     return {
-      status: (getConfig('last_sync_status', 'idle') as 'ok' | 'partial' | 'failed') || 'ok',
+      status: ((await getConfig('last_sync_status', 'idle')) as 'ok' | 'partial' | 'failed') || 'ok',
       fetchedCount: 0,
-      sources: getJsonConfig<string[]>('last_sync_sources', []),
-      diagnostics: getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
-      lastGoodSyncAt: getConfig('last_good_sync_at', ''),
-      nextSyncAt: getConfig('next_sync_at', ''),
+      sources: await getJsonConfig<string[]>('last_sync_sources', []),
+      diagnostics: await getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
+      lastGoodSyncAt: await getConfig('last_good_sync_at', ''),
+      nextSyncAt: await getConfig('next_sync_at', ''),
     };
   }
 
   syncInFlight = true;
   const nowIso = new Date().toISOString();
   const nextSyncAt = new Date(Date.now() + SYNC_INTERVAL_MS).toISOString();
-  setConfig('last_sync_at', nowIso);
-  setConfig('next_sync_at', nextSyncAt);
+  await setConfig('last_sync_at', nowIso);
+  await setConfig('next_sync_at', nextSyncAt);
 
   try {
     const diagnostics: SyncSourceDiagnostic[] = [];
@@ -109,7 +107,6 @@ export async function runHackathonSync(): Promise<{
             if (!fetchedByCanonical.has(ev.canonicalUrl)) {
               fetchedByCanonical.set(ev.canonicalUrl, ev);
             } else {
-              // Merge richer fields when duplicate official registration URL appears across sources
               const existing = fetchedByCanonical.get(ev.canonicalUrl)!;
               if (!existing.prizeText && ev.prizeText) {
                 existing.prizeText = ev.prizeText;
@@ -144,7 +141,6 @@ export async function runHackathonSync(): Promise<{
             checkedAt: new Date().toISOString(),
           });
         } else {
-          // Optional sources skip cleanly without error
           diagnostics.push({
             source: adapter.name,
             url: '',
@@ -157,37 +153,32 @@ export async function runHackathonSync(): Promise<{
       }
     }
 
-    setConfig('sync_diagnostics', JSON.stringify(diagnostics));
+    await setConfig('sync_diagnostics', JSON.stringify(diagnostics));
 
     const totalFetched = fetchedByCanonical.size;
     if (totalFetched === 0) {
-      // Strictly NO automatic demo fallback! Keep last good snapshot if one exists.
-      setConfig('last_sync_status', 'failed');
-      setConfig(
+      await setConfig('last_sync_status', 'failed');
+      await setConfig(
         'last_sync_summary',
         'Live sync returned no events. Previous snapshot preserved if available; no demo data loaded automatically.'
       );
       return {
         status: 'failed',
         fetchedCount: 0,
-        sources: getJsonConfig<string[]>('last_sync_sources', []),
+        sources: await getJsonConfig<string[]>('last_sync_sources', []),
         diagnostics,
-        lastGoodSyncAt: getConfig('last_good_sync_at', ''),
+        lastGoodSyncAt: await getConfig('last_good_sync_at', ''),
         nextSyncAt,
       };
     }
 
     const seenUrls = Array.from(fetchedByCanonical.keys());
-    const upsert = db.prepare(`
+    const upsertSql = `
       INSERT INTO hackathons (
         canonical_url, official_url, name, organiser, start_date, submission_deadline,
         format, location, prize_text, prize_amount, participant_count, categories, summary, source,
         last_seen_at, missed_syncs, is_closed, closed_at, is_demo
-      ) VALUES (
-        @canonicalUrl, @officialUrl, @name, @organiser, @startDate, @submissionDeadline,
-        @format, @location, @prizeText, @prizeAmount, @participantCount, @categories, @summary, @source,
-        @lastSeenAt, 0, @isClosed, @closedAt, 0
-      )
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)
       ON CONFLICT(canonical_url) DO UPDATE SET
         name = excluded.name,
         organiser = excluded.organiser,
@@ -205,66 +196,66 @@ export async function runHackathonSync(): Promise<{
         is_closed = CASE WHEN excluded.is_closed = 1 THEN 1 ELSE 0 END,
         closed_at = CASE WHEN excluded.is_closed = 1 THEN COALESCE(hackathons.closed_at, excluded.closed_at) ELSE NULL END,
         is_demo = 0
-    `);
+    `;
 
     const nowMs = Date.now();
-    const tx = db.transaction(() => {
+    await dbTransaction(async (tx) => {
       for (const ev of fetchedByCanonical.values()) {
         const deadlineMs = ev.submissionDeadline ? new Date(ev.submissionDeadline).getTime() : null;
         const isClosed = deadlineMs !== null && !Number.isNaN(deadlineMs) && deadlineMs < nowMs ? 1 : 0;
-        upsert.run({
-          canonicalUrl: ev.canonicalUrl,
-          officialUrl: ev.officialUrl,
-          name: ev.name,
-          organiser: ev.organiser,
-          startDate: ev.startDate,
-          submissionDeadline: ev.submissionDeadline,
-          format: ev.format,
-          location: ev.location,
-          prizeText: ev.prizeText,
-          prizeAmount: ev.prizeAmount,
-          participantCount: ev.participantCount,
-          categories: JSON.stringify(ev.categories),
-          summary: ev.summary,
-          source: ev.source,
-          lastSeenAt: nowIso,
+        await tx.run(upsertSql, [
+          ev.canonicalUrl,
+          ev.officialUrl,
+          ev.name,
+          ev.organiser,
+          ev.startDate,
+          ev.submissionDeadline,
+          ev.format,
+          ev.location,
+          ev.prizeText,
+          ev.prizeAmount,
+          ev.participantCount,
+          JSON.stringify(ev.categories),
+          ev.summary,
+          ev.source,
+          nowIso,
           isClosed,
-          closedAt: isClosed ? nowIso : null,
-        });
+          isClosed ? nowIso : null,
+        ]);
       }
 
-      const existingLive = db
-        .prepare('SELECT id, canonical_url, submission_deadline, missed_syncs FROM hackathons WHERE is_demo = 0')
-        .all() as Array<{ id: number; canonical_url: string; submission_deadline: string | null; missed_syncs: number }>;
+      const existingLive = await tx.all<{
+        id: number;
+        canonical_url: string;
+        submission_deadline: string | null;
+        missed_syncs: number;
+      }>('SELECT id, canonical_url, submission_deadline, missed_syncs FROM hackathons WHERE is_demo = 0');
 
       const seenSet = new Set(seenUrls);
-      const updateMissed = db.prepare(
-        'UPDATE hackathons SET missed_syncs = ?, is_closed = ?, closed_at = COALESCE(closed_at, ?) WHERE id = ?'
-      );
-      const markDeadlineClosed = db.prepare(
-        'UPDATE hackathons SET is_closed = 1, closed_at = COALESCE(closed_at, ?) WHERE id = ?'
-      );
-
       for (const row of existingLive) {
         const dlMs = row.submission_deadline ? new Date(row.submission_deadline).getTime() : null;
         if (dlMs !== null && !Number.isNaN(dlMs) && dlMs < nowMs) {
-          markDeadlineClosed.run(nowIso, row.id);
+          await tx.run('UPDATE hackathons SET is_closed = 1, closed_at = COALESCE(closed_at, ?) WHERE id = ?', [
+            nowIso,
+            row.id,
+          ]);
         }
         if (!seenSet.has(row.canonical_url)) {
           const nextMissed = row.missed_syncs + 1;
-          updateMissed.run(nextMissed, nextMissed >= 2 ? 1 : 0, nextMissed >= 2 ? nowIso : null, row.id);
+          await tx.run(
+            'UPDATE hackathons SET missed_syncs = ?, is_closed = ?, closed_at = COALESCE(closed_at, ?) WHERE id = ?',
+            [nextMissed, nextMissed >= 2 ? 1 : 0, nextMissed >= 2 ? nowIso : null, row.id]
+          );
         }
       }
     });
 
-    tx();
-
     const requiredActive = ['MLH', 'Devpost'].filter((s) => activeSources.includes(s));
     const status = requiredActive.length === 2 ? 'ok' : 'partial';
-    setConfig('last_good_sync_at', nowIso);
-    setConfig('last_sync_sources', JSON.stringify(activeSources));
-    setConfig('last_sync_status', status);
-    setConfig(
+    await setConfig('last_good_sync_at', nowIso);
+    await setConfig('last_sync_sources', JSON.stringify(activeSources));
+    await setConfig('last_sync_status', status);
+    await setConfig(
       'last_sync_summary',
       `Synced ${totalFetched} event${totalFetched === 1 ? '' : 's'} from ${activeSources.join(', ')}.`
     );

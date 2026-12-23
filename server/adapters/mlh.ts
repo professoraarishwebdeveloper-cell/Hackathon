@@ -9,8 +9,8 @@ import {
   parseParticipantCount,
   parsePrizeAmount,
   readBoundedText,
-} from './shared.ts';
-import type { AdapterEvent, HackathonSourceAdapter, SourceFetchResult } from './types.ts';
+} from './shared';
+import type { AdapterEvent, HackathonSourceAdapter, SourceFetchResult } from './types';
 
 function parseMlhMarkdown(md: string): AdapterEvent[] {
   const events: AdapterEvent[] = [];

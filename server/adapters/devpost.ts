@@ -8,8 +8,8 @@ import {
   parseParticipantCount,
   parsePrizeAmount,
   readBoundedText,
-} from './shared.ts';
-import type { AdapterEvent, HackathonSourceAdapter, SourceFetchResult } from './types.ts';
+} from './shared';
+import type { AdapterEvent, HackathonSourceAdapter, SourceFetchResult } from './types';
 
 function parseDevpostJson(data: unknown): AdapterEvent[] {
   const items: unknown[] =
