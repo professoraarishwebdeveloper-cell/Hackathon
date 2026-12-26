@@ -594,6 +594,19 @@ export async function initSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_ai_usage_month ON ai_usage_log(month_key);
     CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read, created_at);
+
+    CREATE TABLE IF NOT EXISTS hackathon_ai_reviews (
+      hackathon_id INTEGER PRIMARY KEY REFERENCES hackathons(id) ON DELETE CASCADE,
+      verdict TEXT NOT NULL DEFAULT 'balanced' CHECK (verdict IN ('strong', 'balanced', 'risky')),
+      summary TEXT NOT NULL DEFAULT '',
+      pros TEXT NOT NULL DEFAULT '[]',
+      cons TEXT NOT NULL DEFAULT '[]',
+      best_fit TEXT NOT NULL DEFAULT '',
+      model_used TEXT NOT NULL DEFAULT '',
+      slot_id TEXT NOT NULL DEFAULT '',
+      generated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      generated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe additive migration for existing DBs

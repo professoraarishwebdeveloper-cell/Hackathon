@@ -37,7 +37,7 @@ export function AdminPanel({ onGlobalRefresh, onToast }: AdminPanelProps) {
     try {
       const res = await apiFetch<AdminOverview>('/api/admin/overview');
       setData(res);
-      setMajorList(res.config.majorOrganisers.join(', '));
+      setMajorList(Array.isArray(res.config.majorOrganisers) ? res.config.majorOrganisers.join(', ') : '');
       setPrizeThreshold(String(res.config.prizeThreshold));
     } catch (err) {
       onToast(err instanceof ApiError ? err.message : 'Unable to load Admin panel.', 'error');
@@ -314,7 +314,7 @@ export function AdminPanel({ onGlobalRefresh, onToast }: AdminPanelProps) {
             {data.config.lastSyncSummary || 'Sync runs on startup and every 4 hours.'}
           </p>
           <div className="space-y-2.5">
-            {data.config.syncDiagnostics.length === 0 ? (
+            {!Array.isArray(data.config.syncDiagnostics) || data.config.syncDiagnostics.length === 0 ? (
               <p className="text-xs text-[var(--ink-faint)]">No sync runs recorded yet.</p>
             ) : (
               data.config.syncDiagnostics.map((d) => (

@@ -18,11 +18,12 @@ import {
   hashToken,
   logActivity,
   pushNotification,
-} from './server/db';
+} from './server/db.js';
 import {
   clearModelCaches,
   fetchAllModels,
   fetchModelsForSlot,
+  generateHackathonProsCons,
   getAdminAiSettings,
   getAiStatus,
   getAiUsageStats,
@@ -36,15 +37,15 @@ import {
   testSlotConnection,
   type ChatMode,
   type SlotId,
-} from './server/ai';
+} from './server/ai.js';
 import {
   getFeedSourcesInfo,
   isSafeHttpUrl,
   runHackathonSync,
   startSyncScheduler,
   type SyncSourceDiagnostic,
-} from './server/sync';
-import { loadDemoData, unloadDemoData } from './server/demoData';
+} from './server/sync.js';
+import { loadDemoData, unloadDemoData } from './server/demoData.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -491,6 +492,46 @@ async function serializeHackathons(currentUserId: number) {
   const allUsers = await dbAll('SELECT id, display_name FROM users') as Array<{ id: number; display_name: string }>;
   for (const u of allUsers) usersById.set(u.id, u.display_name);
 
+  const aiReviewRows = await dbAll(
+    'SELECT hackathon_id, verdict, summary, pros, cons, best_fit, generated_at FROM hackathon_ai_reviews'
+  ) as Array<{
+    hackathon_id: number;
+    verdict: 'strong' | 'balanced' | 'risky';
+    summary: string;
+    pros: string;
+    cons: string;
+    best_fit: string;
+    generated_at: string;
+  }>;
+  const aiReviewsByHack = new Map<
+    number,
+    { verdict: 'strong' | 'balanced' | 'risky'; summary: string; pros: string[]; cons: string[]; bestFit: string; generatedAt: string }
+  >();
+  for (const r of aiReviewRows) {
+    let pros: string[] = [];
+    let cons: string[] = [];
+    try {
+      const parsedPros = JSON.parse(r.pros || '[]');
+      if (Array.isArray(parsedPros)) pros = parsedPros.filter((p): p is string => typeof p === 'string');
+    } catch {
+      pros = [];
+    }
+    try {
+      const parsedCons = JSON.parse(r.cons || '[]');
+      if (Array.isArray(parsedCons)) cons = parsedCons.filter((c): c is string => typeof c === 'string');
+    } catch {
+      cons = [];
+    }
+    aiReviewsByHack.set(r.hackathon_id, {
+      verdict: r.verdict === 'strong' || r.verdict === 'risky' ? r.verdict : 'balanced',
+      summary: r.summary,
+      pros,
+      cons,
+      bestFit: r.best_fit,
+      generatedAt: r.generated_at,
+    });
+  }
+
   const prizeThreshold = Number(await getConfig('prize_threshold', '10000')) || 10000;
   const majorOrganisers = (await getJsonConfig<string[]>('major_organisers', ['Major League Hacking', 'MLH']))
     .map((entry) => entry.trim().toLowerCase())
@@ -549,6 +590,7 @@ async function serializeHackathons(currentUserId: number) {
       voteCount: voters.length,
       hasVoted,
       voters,
+      aiReview: aiReviewsByHack.get(h.id) || null,
       jitsiRoom: h.jitsi_room,
       jitsiStartedBy: h.jitsi_started_by ? usersById.get(h.jitsi_started_by) || 'Teammate' : null,
       jitsiStartedAt: h.jitsi_started_at,
@@ -755,7 +797,7 @@ app.get('/api/hackathons', requireAuth, async (req: AuthedRequest, res: Response
     lastSyncAt: await getConfig('last_sync_at', ''),
     lastGoodSyncAt: await getConfig('last_good_sync_at', ''),
     nextSyncAt: await getConfig('next_sync_at', ''),
-    lastSyncSources: getJsonConfig<string[]>('last_sync_sources', []),
+    lastSyncSources: await getJsonConfig<string[]>('last_sync_sources', []),
     lastSyncStatus: await getConfig('last_sync_status', 'idle'),
     lastSyncSummary: await getConfig('last_sync_summary', ''),
     prizeThreshold: Number(await getConfig('prize_threshold', '10000')) || 10000,
@@ -819,6 +861,251 @@ app.post('/api/hackathons/:id/vote', requireAuth, async (req: AuthedRequest, res
 
   const updated = (await serializeHackathons(req.user!.id)).find((h) => h.id === hackId);
   res.json({ hackathon: updated, voted, becameSelected });
+});
+
+async function generateAndStoreHackathonReview(
+  hackId: number,
+  userId: number,
+  force: boolean
+): Promise<{
+  aiReview?: {
+    verdict: 'strong' | 'balanced' | 'risky';
+    summary: string;
+    pros: string[];
+    cons: string[];
+    bestFit: string;
+    generatedAt: string;
+  };
+  cached?: boolean;
+  error?: string;
+  status?: number;
+}> {
+  const hack = await dbGet('SELECT * FROM hackathons WHERE id = ?', [hackId]) as
+    | {
+        id: number;
+        name: string;
+        organiser: string;
+        format: 'online' | 'in-person';
+        location: string;
+        submission_deadline: string | null;
+        prize_text: string;
+        participant_count: number | null;
+        categories: string;
+        summary: string;
+        source: string;
+      }
+    | undefined;
+
+  if (!hack) {
+    return { error: 'Hackathon not found.', status: 404 };
+  }
+
+  if (!force) {
+    const existing = await dbGet(
+      'SELECT verdict, summary, pros, cons, best_fit, generated_at FROM hackathon_ai_reviews WHERE hackathon_id = ?',
+      [hackId]
+    ) as
+      | {
+          verdict: 'strong' | 'balanced' | 'risky';
+          summary: string;
+          pros: string;
+          cons: string;
+          best_fit: string;
+          generated_at: string;
+        }
+      | undefined;
+
+    if (existing) {
+      let pros: string[] = [];
+      let cons: string[] = [];
+      try {
+        const p = JSON.parse(existing.pros || '[]');
+        if (Array.isArray(p)) pros = p.filter((x): x is string => typeof x === 'string');
+      } catch {
+        pros = [];
+      }
+      try {
+        const c = JSON.parse(existing.cons || '[]');
+        if (Array.isArray(c)) cons = c.filter((x): x is string => typeof x === 'string');
+      } catch {
+        cons = [];
+      }
+      return {
+        cached: true,
+        aiReview: {
+          verdict: existing.verdict === 'strong' || existing.verdict === 'risky' ? existing.verdict : 'balanced',
+          summary: existing.summary,
+          pros,
+          cons,
+          bestFit: existing.best_fit,
+          generatedAt: existing.generated_at,
+        },
+      };
+    }
+  }
+
+  let categories: string[] = [];
+  try {
+    const parsedCats = JSON.parse(hack.categories || '[]');
+    if (Array.isArray(parsedCats)) categories = parsedCats.filter((c): c is string => typeof c === 'string');
+  } catch {
+    categories = [];
+  }
+
+  const voteCountRow = await dbGet<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM hackathon_votes WHERE hackathon_id = ?',
+    [hackId]
+  );
+  const voteCount = Number(voteCountRow?.cnt ?? 0);
+
+  const memberRows = await dbAll<{ role: string; skills: string }>('SELECT role, skills FROM users ORDER BY id ASC');
+  const teamRoles = memberRows.map((m) => m.role).filter(Boolean);
+  const skillSet = new Set<string>();
+  for (const m of memberRows) {
+    try {
+      const parsed = JSON.parse(m.skills || '[]');
+      if (Array.isArray(parsed)) {
+        for (const s of parsed) {
+          if (typeof s === 'string' && s.trim()) skillSet.add(s.trim());
+        }
+      }
+    } catch {
+      // ignore invalid skills json
+    }
+  }
+
+  const result = await generateHackathonProsCons(userId, {
+    name: hack.name,
+    organiser: hack.organiser,
+    format: hack.format,
+    location: hack.location,
+    submissionDeadline: hack.submission_deadline,
+    prizeText: hack.prize_text,
+    participantCount: hack.participant_count ?? null,
+    categories,
+    summary: hack.summary,
+    source: hack.source,
+    voteCount,
+    voteThreshold: VOTE_SELECT_THRESHOLD,
+    teamRoles,
+    teamSkills: Array.from(skillSet),
+  });
+
+  if (!result.review) {
+    return { error: result.error || 'Could not generate review.', status: result.status || 502 };
+  }
+
+  const generatedAt = new Date().toISOString();
+  await dbRun(
+    `INSERT INTO hackathon_ai_reviews (hackathon_id, verdict, summary, pros, cons, best_fit, model_used, slot_id, generated_by, generated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(hackathon_id) DO UPDATE SET
+       verdict = excluded.verdict,
+       summary = excluded.summary,
+       pros = excluded.pros,
+       cons = excluded.cons,
+       best_fit = excluded.best_fit,
+       model_used = excluded.model_used,
+       slot_id = excluded.slot_id,
+       generated_by = excluded.generated_by,
+       generated_at = excluded.generated_at`,
+    [
+      hackId,
+      result.review.verdict,
+      result.review.summary,
+      JSON.stringify(result.review.pros),
+      JSON.stringify(result.review.cons),
+      result.review.bestFit,
+      result.review.modelUsed,
+      result.review.slotId,
+      userId,
+      generatedAt,
+    ]
+  );
+
+  return {
+    cached: false,
+    aiReview: {
+      verdict: result.review.verdict,
+      summary: result.review.summary,
+      pros: result.review.pros,
+      cons: result.review.cons,
+      bestFit: result.review.bestFit,
+      generatedAt,
+    },
+  };
+}
+
+app.post('/api/hackathons/ai-review-batch', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const scope = req.body?.scope === 'team' ? 'team' : 'mine';
+  const requestedLimit = Number(req.body?.limit);
+  const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(5, Math.floor(requestedLimit))) : 3;
+
+  const all = await serializeHackathons(req.user!.id);
+  const targets = all
+    .filter((h) => !h.isClosed)
+    .filter((h) => (scope === 'mine' ? h.hasVoted : h.voteCount > 0 || h.isSelected))
+    .filter((h) => !h.aiReview)
+    .sort((a, b) => b.voteCount - a.voteCount)
+    .slice(0, limit);
+
+  if (targets.length === 0) {
+    res.json({ generated: 0, remaining: 0, failed: 0, reviews: {} });
+    return;
+  }
+
+  const totalMissing = all
+    .filter((h) => !h.isClosed)
+    .filter((h) => (scope === 'mine' ? h.hasVoted : h.voteCount > 0 || h.isSelected))
+    .filter((h) => !h.aiReview).length;
+
+  let generated = 0;
+  let failed = 0;
+  let lastError = '';
+  let lastStatus = 502;
+  const reviews: Record<number, unknown> = {};
+
+  for (const h of targets) {
+    const out = await generateAndStoreHackathonReview(h.id, req.user!.id, false);
+    if (out.aiReview) {
+      reviews[h.id] = out.aiReview;
+      generated += 1;
+    } else {
+      failed += 1;
+      lastError = out.error || 'Analysis failed.';
+      lastStatus = out.status || 502;
+      if (lastStatus === 503 || lastStatus === 429) {
+        break;
+      }
+    }
+  }
+
+  if (generated === 0 && failed > 0) {
+    res.status(lastStatus).json({ error: lastError });
+    return;
+  }
+
+  res.json({
+    generated,
+    failed,
+    remaining: Math.max(0, totalMissing - generated),
+    reviews,
+  });
+});
+
+app.post('/api/hackathons/:id/ai-review', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const hackId = Number(req.params.id);
+  if (!Number.isInteger(hackId) || hackId <= 0) {
+    res.status(400).json({ error: 'Invalid hackathon id.' });
+    return;
+  }
+  const force = Boolean(req.body?.force);
+  const out = await generateAndStoreHackathonReview(hackId, req.user!.id, force);
+  if (!out.aiReview) {
+    res.status(out.status || 502).json({ error: out.error || 'Could not generate review.' });
+    return;
+  }
+  res.json({ aiReview: out.aiReview, cached: Boolean(out.cached) });
 });
 
 app.post('/api/hackathons/:id/tags', requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -2235,7 +2522,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req: AuthedRequ
       aiModelLabel: aiStatus.modelLabel,
       aiMonthlyCap: aiStatus.monthlyCap,
       aiMonthlyUsed: await getMonthlyUsageCount(),
-      majorOrganisers: getJsonConfig<string[]>('major_organisers', []),
+      majorOrganisers: await getJsonConfig<string[]>('major_organisers', []),
       prizeThreshold: Number(await getConfig('prize_threshold', '10000')) || 10000,
       demoMode: await getConfig('demo_mode', 'false') === 'true',
       lastSyncAt: await getConfig('last_sync_at', ''),
@@ -2243,7 +2530,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (req: AuthedRequ
       nextSyncAt: await getConfig('next_sync_at', ''),
       lastSyncStatus: await getConfig('last_sync_status', 'idle'),
       lastSyncSummary: await getConfig('last_sync_summary', ''),
-      syncDiagnostics: getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
+      syncDiagnostics: await getJsonConfig<SyncSourceDiagnostic[]>('sync_diagnostics', []),
       feedSources: getFeedSourcesInfo(),
     },
     aiSettings: await getAdminAiSettings(),

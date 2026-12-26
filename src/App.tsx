@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Compass,
+  Vote,
   Users,
   Bot,
   KanbanSquare,
@@ -18,6 +19,7 @@ import { apiFetch, ApiError, formatRelativeTime } from './lib/api';
 import { AuthGate } from './components/AuthGate';
 import { LoginMotion } from './components/LoginMotion';
 import { HackathonBoard } from './components/HackathonBoard';
+import { VotesView } from './components/VotesView';
 import { TeamSpace } from './components/TeamSpace';
 import { ResearchChat } from './components/ResearchChat';
 import { TasksKanban } from './components/TasksKanban';
@@ -59,7 +61,15 @@ export default function App() {
       return false;
     }
   });
-  const [activeTab, setActiveTab] = useState<NavTab>('board');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    try {
+      const page = new URLSearchParams(window.location.search).get('page');
+      if (page === 'votes') return 'votes';
+    } catch {
+      // ignore
+    }
+    return 'board';
+  });
   const [teamSpaceHackId, setTeamSpaceHackId] = useState<number | null>(null);
 
   const [hackathons, setHackathons] = useState<Hackathon[]>([]);
@@ -143,6 +153,22 @@ export default function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (activeTab === 'votes') {
+        params.set('page', 'votes');
+      } else {
+        params.delete('page');
+      }
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    } catch {
+      // ignore history errors
+    }
+  }, [activeTab, user]);
 
   function navigateLogin(toClassic: boolean) {
     const nextPath = toClassic ? '/login-classic' : '/';
@@ -308,11 +334,13 @@ export default function App() {
   }
 
   const selectedHackathons = hackathons.filter((h) => h.isSelected && !h.isClosed);
+  const waitingOnYouCount = hackathons.filter((h) => !h.isClosed && !h.hasVoted && h.voteCount > 0).length;
   const statusDotColor =
     user.status === 'free' ? 'var(--teal)' : user.status === 'busy' ? 'var(--urgent)' : 'var(--muted)';
 
-  const desktopNav: Array<{ id: NavTab; label: string }> = [
+  const desktopNav: Array<{ id: NavTab; label: string; badge?: number }> = [
     { id: 'board', label: 'Board' },
+    { id: 'votes', label: 'Votes', badge: waitingOnYouCount },
     { id: 'team', label: 'Team' },
     { id: 'chat', label: 'CrewPilot' },
     { id: 'tasks', label: 'Tasks' },
@@ -320,12 +348,13 @@ export default function App() {
     ...(user.isAdmin ? [{ id: 'admin' as NavTab, label: 'Admin' }] : []),
   ];
 
-  const mobileNav: Array<{ id: NavTab; label: string; icon: typeof Compass }> = [
+  const mobileNav: Array<{ id: NavTab; label: string; icon: typeof Compass; badge?: number }> = [
     { id: 'board', label: 'Board', icon: Compass },
+    { id: 'votes', label: 'Votes', icon: Vote, badge: waitingOnYouCount },
     { id: 'team', label: 'Team', icon: Users },
-    { id: 'chat', label: 'CrewPilot', icon: Bot },
+    { id: 'chat', label: 'AI', icon: Bot },
     { id: 'tasks', label: 'Tasks', icon: KanbanSquare },
-    { id: 'profile', label: 'Profile', icon: UserCircle },
+    { id: 'profile', label: 'Me', icon: UserCircle },
   ];
 
   return (
@@ -391,11 +420,19 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => setActiveTab(item.id)}
-                    className={`relative h-full flex items-center whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    className={`relative h-full flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                       active ? 'text-[var(--ink)] font-semibold' : 'text-[var(--muted)] hover:text-[var(--ink)]'
                     }`}
                   >
-                    {item.label}
+                    <span>{item.label}</span>
+                    {item.badge && item.badge > 0 ? (
+                      <span
+                        title={`${item.badge} event${item.badge === 1 ? '' : 's'} with crew votes waiting on you`}
+                        className="min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--accent-1)]/15 text-[var(--accent-1)] text-[11px] font-bold inline-flex items-center justify-center tabular-nums"
+                      >
+                        {item.badge > 99 ? '99+' : item.badge}
+                      </span>
+                    ) : null}
                     {active && (
                       <motion.span
                         layoutId="nav-underline-desktop"
@@ -615,7 +652,24 @@ export default function App() {
                   setTeamSpaceHackId(id);
                   setActiveTab('team');
                 }}
+                onOpenVotes={() => setActiveTab('votes')}
                 onGoToAdmin={() => setActiveTab('admin')}
+                onToast={pushToast}
+              />
+            )}
+
+            {activeTab === 'votes' && (
+              <VotesView
+                hackathons={hackathons}
+                members={members}
+                meta={boardMeta}
+                loading={boardLoading}
+                onRefresh={refreshWorkspace}
+                onOpenTeamSpace={(id) => {
+                  setTeamSpaceHackId(id);
+                  setActiveTab('team');
+                }}
+                onBackToBoard={() => setActiveTab('board')}
                 onToast={pushToast}
               />
             )}
@@ -671,7 +725,7 @@ export default function App() {
         {/* Mobile Bottom Nav */}
         <nav
           aria-label="Primary navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 hc-header-glass border-t border-[var(--line)] grid grid-cols-5 items-center"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 hc-header-glass border-t border-[var(--line)] grid grid-cols-6 items-center"
         >
           {mobileNav.map((item) => {
             const Icon = item.icon;
@@ -689,10 +743,17 @@ export default function App() {
                   <motion.span
                     layoutId="nav-underline-mobile"
                     transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                    className="accent-underline absolute top-0 left-3 right-3 h-[2px]"
+                    className="accent-underline absolute top-0 left-2 right-2 h-[2px]"
                   />
                 )}
-                <Icon className="w-5 h-5" />
+                <span className="relative inline-flex">
+                  <Icon className="w-5 h-5" />
+                  {item.badge && item.badge > 0 ? (
+                    <span className="absolute -top-1 -right-2 min-w-[14px] h-[14px] px-0.5 rounded-full bg-[var(--accent-1)] text-[var(--surface)] text-[9px] font-bold flex items-center justify-center tabular-nums">
+                      {item.badge > 9 ? '9+' : item.badge}
+                    </span>
+                  ) : null}
+                </span>
                 <span className="truncate">{item.label}</span>
               </button>
             );

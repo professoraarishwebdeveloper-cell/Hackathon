@@ -1,5 +1,5 @@
 export type MemberStatus = 'free' | 'busy' | 'offline';
-export type NavTab = 'board' | 'team' | 'chat' | 'tasks' | 'profile' | 'admin';
+export type NavTab = 'board' | 'votes' | 'team' | 'chat' | 'tasks' | 'profile' | 'admin';
 
 export interface Member {
   id: number;
@@ -20,6 +20,15 @@ export interface Voter {
   id: number;
   displayName: string;
   role: string;
+}
+
+export interface HackathonAiReview {
+  verdict: 'strong' | 'balanced' | 'risky';
+  summary: string;
+  pros: string[];
+  cons: string[];
+  bestFit: string;
+  generatedAt: string;
 }
 
 export interface Hackathon {
@@ -49,6 +58,7 @@ export interface Hackathon {
   voteCount: number;
   hasVoted: boolean;
   voters: Voter[];
+  aiReview?: HackathonAiReview | null;
   jitsiRoom: string | null;
   jitsiStartedBy: string | null;
   jitsiStartedAt: string | null;

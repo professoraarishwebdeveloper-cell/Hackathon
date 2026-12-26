@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import confetti from 'canvas-confetti';
-import { Search, SlidersHorizontal, X, Check, RefreshCw, CalendarClock, Inbox } from 'lucide-react';
+import { Search, SlidersHorizontal, X, Check, RefreshCw, CalendarClock, Inbox, ArrowRight } from 'lucide-react';
 import { apiFetch, ApiError, formatCountdown, formatDateShort, formatRelativeTime } from '../lib/api';
 import { TicketRow } from './TicketRow';
 import { ScrollReveal, SpotlightCard } from './MotionEffects';
@@ -14,6 +14,7 @@ interface HackathonBoardProps {
   isAdmin: boolean;
   onRefresh: () => Promise<void>;
   onOpenTeamSpace: (hackathonId: number) => void;
+  onOpenVotes?: () => void;
   onGoToAdmin: () => void;
   onToast: (msg: string, tone?: 'ok' | 'warn' | 'error') => void;
 }
@@ -36,6 +37,7 @@ export function HackathonBoard({
   isAdmin,
   onRefresh,
   onOpenTeamSpace,
+  onOpenVotes,
   onGoToAdmin,
   onToast,
 }: HackathonBoardProps) {
@@ -678,29 +680,41 @@ export function HackathonBoard({
         )}
 
         {/* Open / Archive Tabs with accent active underline */}
-        <div className="flex items-center gap-6 border-b border-[var(--line)]">
-          {(['open', 'archive'] as const).map((t) => {
-            const active = tab === t;
-            return (
-              <button
-                key={t}
-                type="button"
-                onClick={() => setTab(t)}
-                className={`relative pb-3 text-[15px] font-semibold cursor-pointer tabular-nums transition-colors ${
-                  active ? 'text-[var(--ink)]' : 'text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {t === 'open' ? `Open (${openCount})` : `Archive (${archiveCount})`}
-                {active && (
-                  <motion.span
-                    layoutId="board-tab-underline"
-                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                    className="accent-underline absolute bottom-[-1px] left-0 right-0 h-[2px]"
-                  />
-                )}
-              </button>
-            );
-          })}
+        <div className="flex items-center justify-between gap-4 border-b border-[var(--line)]">
+          <div className="flex items-center gap-6">
+            {(['open', 'archive'] as const).map((t) => {
+              const active = tab === t;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTab(t)}
+                  className={`relative pb-3 text-[15px] font-semibold cursor-pointer tabular-nums transition-colors ${
+                    active ? 'text-[var(--ink)]' : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {t === 'open' ? `Open (${openCount})` : `Archive (${archiveCount})`}
+                  {active && (
+                    <motion.span
+                      layoutId="board-tab-underline"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="accent-underline absolute bottom-[-1px] left-0 right-0 h-[2px]"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          {onOpenVotes && (
+            <button
+              type="button"
+              onClick={onOpenVotes}
+              className="pb-3 text-xs sm:text-sm font-medium text-[var(--muted)] hover:text-[var(--ink)] inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+            >
+              <span>Votes hub</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         {/* Single-column Ticket List (16px gap) */}
