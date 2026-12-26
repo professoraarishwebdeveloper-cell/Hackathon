@@ -607,6 +607,16 @@ export async function initSchema(): Promise<void> {
       generated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
       generated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE INDEX IF NOT EXISTS idx_hackathons_closed_dl ON hackathons(is_closed, submission_deadline);
+    CREATE INDEX IF NOT EXISTS idx_hack_votes_hack ON hackathon_votes(hackathon_id);
+    CREATE INDEX IF NOT EXISTS idx_hack_votes_user ON hackathon_votes(user_id);
+    CREATE INDEX IF NOT EXISTS idx_hack_tags_hack_status ON hackathon_tags(hackathon_id, moderation_status);
+    CREATE INDEX IF NOT EXISTS idx_team_messages_hack_id ON team_messages(hackathon_id, id);
+    CREATE INDEX IF NOT EXISTS idx_shared_notes_hack ON shared_notes(hackathon_id, pinned, id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_status_order ON tasks(status, sort_order, id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_hack ON tasks(hackathon_id);
+    CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(id);
   `);
 
   // Safe additive migration for existing DBs

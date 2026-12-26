@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import {
@@ -16,6 +16,7 @@ import {
   Layers,
   Loader2,
   RefreshCw,
+  Scale,
   Search,
   SkipForward,
   Sparkles,
@@ -29,12 +30,12 @@ import {
 import {
   apiFetch,
   ApiError,
-  formatCountdown,
   formatDateShort,
   formatRelativeTime,
   initials,
   safeExternalHref,
 } from '../lib/api';
+import { LiveCountdown } from './LiveCountdown';
 import { ScrollReveal, SpotlightCard } from './MotionEffects';
 import type { BoardMeta, Hackathon, HackathonAiReview, Member } from '../types';
 
@@ -285,13 +286,15 @@ interface VoteCardProps {
   review: HackathonAiReview | null;
   reviewLoading: boolean;
   showAiReview: boolean;
+  isCompared: boolean;
   compact?: boolean;
   onVote: (id: number) => void;
   onAnalyze: (id: number, force: boolean) => void;
+  onToggleCompare: (id: number) => void;
   onOpenTeamSpace: (id: number) => void;
 }
 
-function VoteCard({
+const VoteCard = memo(function VoteCard({
   hackathon,
   members,
   voteThreshold,
@@ -301,9 +304,11 @@ function VoteCard({
   review,
   reviewLoading,
   showAiReview,
+  isCompared,
   compact = false,
   onVote,
   onAnalyze,
+  onToggleCompare,
   onOpenTeamSpace,
 }: VoteCardProps) {
   const [expanded, setExpanded] = useState(false);
@@ -395,9 +400,14 @@ function VoteCard({
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted)] tabular-nums">
             <span className="font-medium text-[var(--ink)]">
-              {hackathon.submissionDeadline
-                ? `${formatCountdown(hackathon.submissionDeadline, nowMs)} · ${formatDateShort(hackathon.submissionDeadline)}`
-                : 'Deadline TBD'}
+              {hackathon.submissionDeadline ? (
+                <>
+                  <LiveCountdown iso={hackathon.submissionDeadline} fallbackNowMs={nowMs} className="font-mono" />
+                  {` · ${formatDateShort(hackathon.submissionDeadline)}`}
+                </>
+              ) : (
+                'Deadline TBD'
+              )}
             </span>
             {hackathon.prizeText && (
               <>
@@ -461,15 +471,27 @@ function VoteCard({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
-              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
-            >
-              <span>{expanded ? 'Hide details' : 'Details'}</span>
-              {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => onToggleCompare(hackathon.id)}
+                className={`inline-flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors ${
+                  isCompared ? 'text-[var(--accent-1)] font-semibold' : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <Scale className="w-3.5 h-3.5" />
+                <span>{isCompared ? 'Comparing' : 'Compare'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
+                aria-expanded={expanded}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
+              >
+                <span>{expanded ? 'Hide details' : 'Details'}</span>
+                {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
 
           <AnimatePresence initial={false}>
@@ -539,7 +561,7 @@ function VoteCard({
       </div>
     </SpotlightCard>
   );
-}
+});
 
 export function VotesView({
   hackathons,
@@ -563,6 +585,8 @@ export function VotesView({
   const [reviewOverrides, setReviewOverrides] = useState<Record<number, HackathonAiReview>>({});
   const [reviewBusyIds, setReviewBusyIds] = useState<Record<number, boolean>>({});
   const [batchBusy, setBatchBusy] = useState(false);
+  const [compareIds, setCompareIds] = useState<number[]>([]);
+  const [compareOpen, setCompareOpen] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now());
   const [skippedIds, setSkippedIds] = useState<number[]>([]);
   const [copied, setCopied] = useState(false);
@@ -574,9 +598,33 @@ export function VotesView({
   const maxMembers = meta?.maxMembers ?? 6;
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    // Tick once per minute — individual <LiveCountdown /> leaves handle <24h seconds cleanly
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    }, 60_000);
     return () => window.clearInterval(id);
   }, []);
+
+  const toggleCompare = useCallback(
+    (id: number) => {
+      setCompareIds((prev) => {
+        if (prev.includes(id)) return prev.filter((x) => x !== id);
+        if (prev.length >= 3) {
+          onToast('You can compare up to 3 hackathons at a time.', 'warn');
+          return prev;
+        }
+        return [...prev, id];
+      });
+    },
+    [onToast]
+  );
+
+  const comparedHackathons = useMemo(
+    () => compareIds.map((id) => hackathons.find((h) => h.id === id)).filter((h): h is Hackathon => Boolean(h)),
+    [compareIds, hackathons]
+  );
 
   useEffect(() => {
     setListLimit(25);
@@ -1281,9 +1329,11 @@ export function VotesView({
                     review={getReviewFor(h)}
                     reviewLoading={Boolean(reviewBusyIds[h.id])}
                     showAiReview
+                    isCompared={compareIds.includes(h.id)}
                     compact
                     onVote={handleVote}
                     onAnalyze={(id, force) => handleAnalyze(id, force, false)}
+                    onToggleCompare={toggleCompare}
                     onOpenTeamSpace={onOpenTeamSpace}
                   />
                 ))}
@@ -1345,9 +1395,11 @@ export function VotesView({
                     review={getReviewFor(h)}
                     reviewLoading={Boolean(reviewBusyIds[h.id])}
                     showAiReview={h.voteCount > 0 || h.isSelected}
+                    isCompared={compareIds.includes(h.id)}
                     compact
                     onVote={handleVote}
                     onAnalyze={(id, force) => handleAnalyze(id, force, false)}
+                    onToggleCompare={toggleCompare}
                     onOpenTeamSpace={onOpenTeamSpace}
                   />
                 ))}
@@ -1402,9 +1454,18 @@ export function VotesView({
                     </h2>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-[var(--muted)] tabular-nums">
                       <span className="font-medium text-[var(--ink)]">
-                        {currentTriage.submissionDeadline
-                          ? `${formatCountdown(currentTriage.submissionDeadline, nowMs)} · due ${formatDateShort(currentTriage.submissionDeadline)}`
-                          : 'Deadline TBD'}
+                        {currentTriage.submissionDeadline ? (
+                          <>
+                            <LiveCountdown
+                              iso={currentTriage.submissionDeadline}
+                              fallbackNowMs={nowMs}
+                              className="font-mono"
+                            />
+                            {` · due ${formatDateShort(currentTriage.submissionDeadline)}`}
+                          </>
+                        ) : (
+                          'Deadline TBD'
+                        )}
                       </span>
                       {currentTriage.prizeText && (
                         <>
@@ -1587,8 +1648,10 @@ export function VotesView({
                   review={getReviewFor(h)}
                   reviewLoading={Boolean(reviewBusyIds[h.id])}
                   showAiReview={subTab === 'voted' || subTab === 'selected' || h.hasVoted || h.voteCount > 0 || h.isSelected}
+                  isCompared={compareIds.includes(h.id)}
                   onVote={handleVote}
                   onAnalyze={(id, force) => handleAnalyze(id, force, false)}
+                  onToggleCompare={toggleCompare}
                   onOpenTeamSpace={onOpenTeamSpace}
                 />
               ))}
@@ -1656,6 +1719,245 @@ export function VotesView({
           </section>
         </ScrollReveal>
       )}
+
+      {/* Floating Comparison Tray */}
+      <AnimatePresence>
+        {comparedHackathons.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 16 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-40 rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-xl px-4 py-2.5 flex items-center gap-3 max-w-[92vw]"
+          >
+            <Scale className="w-4 h-4 text-[var(--accent-1)] shrink-0" />
+            <span className="text-xs sm:text-sm font-medium text-[var(--ink)] whitespace-nowrap">
+              {comparedHackathons.length}/3 selected to compare
+            </span>
+            <button
+              type="button"
+              onClick={() => setCompareOpen(true)}
+              disabled={comparedHackathons.length < 2}
+              className="accent-btn h-8 px-3.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-45 whitespace-nowrap"
+            >
+              Compare now
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompareIds([])}
+              aria-label="Clear comparison"
+              className="w-7 h-7 rounded-md text-[var(--muted)] hover:text-[var(--ink)] flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Side-by-Side Comparison Modal */}
+      <AnimatePresence>
+        {compareOpen && comparedHackathons.length >= 2 && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
+            onClick={() => setCompareOpen(false)}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Compare hackathons"
+              initial={{ opacity: 0, scale: 0.97, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 8 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-5xl max-h-[86vh] rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl flex flex-col overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-[var(--line)] flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-[var(--ink)]">Side-by-side comparison</h2>
+                  <p className="text-xs text-[var(--muted)]">
+                    Compare deadlines, prizes, crew support, and CrewPilot pros &amp; cons.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCompareOpen(false)}
+                  aria-label="Close comparison"
+                  className="w-8 h-8 rounded-lg border border-[var(--line)] flex items-center justify-center text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="overflow-auto p-5">
+                <table className="w-full border-collapse text-sm min-w-[640px]">
+                  <thead>
+                    <tr className="border-b border-[var(--line)]">
+                      <th className="text-left py-2.5 pr-4 w-36 text-xs font-semibold text-[var(--muted)]">Metric</th>
+                      {comparedHackathons.map((h) => (
+                        <th key={h.id} className="text-left py-2.5 px-3 align-top">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="font-display font-bold text-base text-[var(--ink)] leading-snug">
+                                {h.name}
+                              </div>
+                              <div className="text-xs font-normal text-[var(--muted)]">{h.organiser}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => toggleCompare(h.id)}
+                              className="text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+                              aria-label={`Remove ${h.name}`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--line)]/70 text-xs">
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)]">Crew votes</td>
+                      {comparedHackathons.map((h) => (
+                        <td key={h.id} className="py-3 px-3 font-mono tabular-nums text-[var(--ink)]">
+                          {h.voteCount} / {voteThreshold} {h.isSelected ? '· Selected' : ''}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)]">Deadline</td>
+                      {comparedHackathons.map((h) => (
+                        <td key={h.id} className="py-3 px-3 font-mono tabular-nums text-[var(--ink)]">
+                          {h.submissionDeadline ? formatDateShort(h.submissionDeadline) : 'TBD'}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)]">Prize pool</td>
+                      {comparedHackathons.map((h) => (
+                        <td key={h.id} className="py-3 px-3 font-semibold text-[var(--ink)] tabular-nums">
+                          {h.prizeText || 'Not listed'}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)]">Format</td>
+                      {comparedHackathons.map((h) => (
+                        <td key={h.id} className="py-3 px-3 text-[var(--ink)]">
+                          {h.format === 'online' ? 'Online' : h.location || 'In-person'}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)]">Participants</td>
+                      {comparedHackathons.map((h) => (
+                        <td key={h.id} className="py-3 px-3 font-mono tabular-nums text-[var(--ink)]">
+                          {h.participantCount && h.participantCount > 0
+                            ? h.participantCount.toLocaleString()
+                            : 'Unknown'}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)] align-top">CrewPilot verdict</td>
+                      {comparedHackathons.map((h) => {
+                        const r = getReviewFor(h);
+                        return (
+                          <td key={h.id} className="py-3 px-3 align-top text-[var(--ink)]">
+                            {r ? (
+                              <div className="space-y-1">
+                                <span
+                                  className={`font-semibold ${
+                                    r.verdict === 'strong'
+                                      ? 'text-[var(--teal)]'
+                                      : r.verdict === 'risky'
+                                        ? 'text-[var(--urgent)]'
+                                        : 'text-[var(--accent-1)]'
+                                  }`}
+                                >
+                                  {r.verdict === 'strong'
+                                    ? 'Strong pick'
+                                    : r.verdict === 'risky'
+                                      ? 'Risky bet'
+                                      : 'Balanced bet'}
+                                </span>
+                                <p className="text-[var(--muted)] leading-snug">{r.summary}</p>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={Boolean(reviewBusyIds[h.id])}
+                                onClick={() => handleAnalyze(h.id, false, false)}
+                                className="underline text-[var(--accent-1)] font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                {reviewBusyIds[h.id] ? 'Analyzing...' : 'Generate pros & cons'}
+                              </button>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--teal)] align-top">Why it&apos;s good</td>
+                      {comparedHackathons.map((h) => {
+                        const r = getReviewFor(h);
+                        return (
+                          <td key={h.id} className="py-3 px-3 align-top text-[var(--ink)]">
+                            {r ? (
+                              <ul className="space-y-1 leading-snug">
+                                {r.pros.map((p, i) => (
+                                  <li key={i}>+ {p}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <span className="text-[var(--muted)]">—</span>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--urgent)] align-top">Why it could be bad</td>
+                      {comparedHackathons.map((h) => {
+                        const r = getReviewFor(h);
+                        return (
+                          <td key={h.id} className="py-3 px-3 align-top text-[var(--ink)]">
+                            {r ? (
+                              <ul className="space-y-1 leading-snug">
+                                {r.cons.map((c, i) => (
+                                  <li key={i}>− {c}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <span className="text-[var(--muted)]">—</span>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                    <tr>
+                      <td className="py-3 pr-4 font-semibold text-[var(--muted)] align-top">Best build angle</td>
+                      {comparedHackathons.map((h) => {
+                        const r = getReviewFor(h);
+                        return (
+                          <td key={h.id} className="py-3 px-3 align-top text-[var(--muted)] leading-snug">
+                            {r?.bestFit || '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

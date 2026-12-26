@@ -1,8 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import confetti from 'canvas-confetti';
-import { Search, SlidersHorizontal, X, Check, RefreshCw, CalendarClock, Inbox, ArrowRight } from 'lucide-react';
-import { apiFetch, ApiError, formatCountdown, formatDateShort, formatRelativeTime } from '../lib/api';
+import {
+  Search,
+  SlidersHorizontal,
+  X,
+  Check,
+  RefreshCw,
+  CalendarClock,
+  Inbox,
+  ArrowRight,
+  LayoutGrid,
+  List,
+  ExternalLink,
+  Sparkles,
+} from 'lucide-react';
+import { apiFetch, ApiError, formatDateShort, formatRelativeTime, safeExternalHref } from '../lib/api';
+import { LiveCountdown } from './LiveCountdown';
 import { TicketRow } from './TicketRow';
 import { ScrollReveal, SpotlightCard } from './MotionEffects';
 import type { BoardMeta, Hackathon } from '../types';
@@ -68,15 +82,36 @@ export function HackathonBoard({
   const [dropActive, setDropActive] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [visibleCount, setVisibleCount] = useState(25);
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>(() => {
+    try {
+      return localStorage.getItem('hackcrew_board_view') === 'grid' ? 'grid' : 'list';
+    } catch {
+      return 'list';
+    }
+  });
+  const [reviewedOnly, setReviewedOnly] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now());
   const celebratedRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
-    setVisibleCount(25);
-  }, [tab, search, selectedCategories, format, dateRange, prizeRange, openOnly, majorOnly, sortOpen, sortArchive]);
+    try {
+      localStorage.setItem('hackcrew_board_view', viewMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [viewMode]);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    setVisibleCount(25);
+  }, [tab, search, selectedCategories, format, dateRange, prizeRange, openOnly, majorOnly, reviewedOnly, sortOpen, sortArchive]);
+
+  useEffect(() => {
+    // Tick once per minute — individual <LiveCountdown /> leaves handle <24h seconds cleanly
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    }, 60_000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -183,6 +218,7 @@ export function HackathonBoard({
       if (tab === 'archive' && !h.isClosed) return false;
       if (format !== 'all' && h.format !== format) return false;
       if (majorOnly && !h.isMajor) return false;
+      if (reviewedOnly && !h.aiReview) return false;
       if (openOnly && h.isClosed) return false;
       if (selectedCategories.length > 0) {
         const lower = h.categories.map((c) => c.toLowerCase());
@@ -224,7 +260,7 @@ export function HackathonBoard({
       if (activeSort === 'prize') return (b.prizeAmount ?? -1) - (a.prizeAmount ?? -1);
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
-  }, [hackathons, tab, format, majorOnly, openOnly, selectedCategories, dateRange, prizeRange, search, activeSort, nowMs]);
+  }, [hackathons, tab, format, majorOnly, reviewedOnly, openOnly, selectedCategories, dateRange, prizeRange, search, activeSort, nowMs]);
 
   const hasActiveFilters =
     search.trim().length > 0 ||
@@ -233,7 +269,8 @@ export function HackathonBoard({
     dateRange !== 'all' ||
     prizeRange !== 'all' ||
     openOnly ||
-    majorOnly;
+    majorOnly ||
+    reviewedOnly;
 
   function clearFilters() {
     setSearch('');
@@ -243,43 +280,47 @@ export function HackathonBoard({
     setPrizeRange('all');
     setOpenOnly(false);
     setMajorOnly(false);
+    setReviewedOnly(false);
   }
 
   function toggleCategory(cat: string) {
     setSelectedCategories((prev) => (prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]));
   }
 
-  async function handleVote(id: number) {
-    try {
-      const res = await apiFetch<{ hackathon: Hackathon; voted: boolean; becameSelected: boolean }>(
-        `/api/hackathons/${id}/vote`,
-        { method: 'POST' }
-      );
-      if (res.becameSelected && !celebratedRef.current.has(id)) {
-        celebratedRef.current.add(id);
-        confetti({
-          particleCount: 70,
-          angle: 60,
-          spread: 65,
-          origin: { x: 0.15, y: 0.7 },
-          colors: ['#F0805A', '#F59E0B', '#F3F1EE', '#5BB8AE'],
-        });
-        confetti({
-          particleCount: 70,
-          angle: 120,
-          spread: 65,
-          origin: { x: 0.85, y: 0.7 },
-          colors: ['#F0805A', '#F59E0B', '#F3F1EE', '#5BB8AE'],
-        });
-        onToast(`${res.hackathon.name} is now Selected!`, 'ok');
-      } else {
-        onToast(res.voted ? 'Vote added.' : 'Vote removed.', 'ok');
+  const handleVote = useCallback(
+    async (id: number) => {
+      try {
+        const res = await apiFetch<{ hackathon: Hackathon; voted: boolean; becameSelected: boolean }>(
+          `/api/hackathons/${id}/vote`,
+          { method: 'POST' }
+        );
+        if (res.becameSelected && !celebratedRef.current.has(id)) {
+          celebratedRef.current.add(id);
+          confetti({
+            particleCount: 70,
+            angle: 60,
+            spread: 65,
+            origin: { x: 0.15, y: 0.7 },
+            colors: ['#F0805A', '#F59E0B', '#F3F1EE', '#5BB8AE'],
+          });
+          confetti({
+            particleCount: 70,
+            angle: 120,
+            spread: 65,
+            origin: { x: 0.85, y: 0.7 },
+            colors: ['#F0805A', '#F59E0B', '#F3F1EE', '#5BB8AE'],
+          });
+          onToast(`${res.hackathon.name} is now Selected!`, 'ok');
+        } else {
+          onToast(res.voted ? 'Vote added.' : 'Vote removed.', 'ok');
+        }
+        await onRefresh();
+      } catch (err) {
+        onToast(err instanceof ApiError ? err.message : 'Could not update vote.', 'error');
       }
-      await onRefresh();
-    } catch (err) {
-      onToast(err instanceof ApiError ? err.message : 'Could not update vote.', 'error');
-    }
-  }
+    },
+    [onRefresh, onToast]
+  );
 
   async function handleAddTag(id: number, tag: string) {
     try {
@@ -422,9 +463,11 @@ export function HackathonBoard({
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
             <span className="font-semibold text-[var(--urgent)]">Closing soon</span>
             <span className="font-display font-bold text-[var(--ink)]">{urgentSelected.name}</span>
-            <span className="font-display font-bold text-[var(--urgent)] tabular-nums">
-              {formatCountdown(urgentSelected.submissionDeadline, nowMs)}
-            </span>
+            <LiveCountdown
+              iso={urgentSelected.submissionDeadline}
+              fallbackNowMs={nowMs}
+              className="font-mono font-bold text-[var(--urgent)] tabular-nums"
+            />
           </div>
           <button
             type="button"
@@ -592,8 +635,85 @@ export function HackathonBoard({
               <option value="prize">Biggest prize</option>
               <option value="newest">Newest</option>
             </select>
+            <div className="hidden sm:flex items-center rounded-lg border border-[var(--line)] bg-[var(--surface)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                aria-label="Ticket list view"
+                aria-pressed={viewMode === 'list'}
+                className={`w-8 h-8 rounded-md flex items-center justify-center cursor-pointer transition-colors ${
+                  viewMode === 'list' ? 'bg-[var(--surface-elevated)] text-[var(--ink)]' : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <List className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                aria-label="Compact grid view"
+                aria-pressed={viewMode === 'grid'}
+                className={`w-8 h-8 rounded-md flex items-center justify-center cursor-pointer transition-colors ${
+                  viewMode === 'grid' ? 'bg-[var(--surface-elevated)] text-[var(--ink)]' : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <LayoutGrid className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         </div>
+
+        {/* Fast one-click segmented filter strip */}
+        {tab === 'open' && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setDateRange((v) => (v === '7d' ? 'all' : '7d'));
+              }}
+              className={`h-8 px-3 rounded-lg border font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                dateRange === '7d'
+                  ? 'border-[var(--accent-1)] text-[var(--ink)] bg-[var(--accent-1)]/12'
+                  : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              Closing &lt;7d
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormat((v) => (v === 'online' ? 'all' : 'online'))}
+              className={`h-8 px-3 rounded-lg border font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                format === 'online'
+                  ? 'border-[var(--accent-1)] text-[var(--ink)] bg-[var(--accent-1)]/12'
+                  : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              Online only
+            </button>
+            <button
+              type="button"
+              onClick={() => setMajorOnly((v) => !v)}
+              className={`h-8 px-3 rounded-lg border font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                majorOnly
+                  ? 'border-[var(--accent-1)] text-[var(--ink)] bg-[var(--accent-1)]/12'
+                  : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              Major events
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewedOnly((v) => !v)}
+              className={`h-8 px-3 rounded-lg border font-medium cursor-pointer inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                reviewedOnly
+                  ? 'border-[var(--teal)] text-[var(--ink)] bg-[var(--teal)]/12'
+                  : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              <Sparkles className="w-3 h-3 text-[var(--teal)]" />
+              CrewPilot reviewed
+            </button>
+          </div>
+        )}
 
         {/* Active filter chips ONLY when filters are set */}
         {hasActiveFilters && (
@@ -796,13 +916,100 @@ export function HackathonBoard({
               </button>
             )}
           </div>
+        ) : viewMode === 'grid' ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filtered.slice(0, visibleCount).map((h) => {
+              const officialHref = safeExternalHref(h.officialUrl);
+              return (
+                <article
+                  key={h.id}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] hover:border-[var(--muted)]/55 p-4 flex flex-col justify-between gap-3 transition-colors"
+                >
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted)]">
+                      <span className="truncate font-medium text-[var(--ink)]/90">{h.organiser}</span>
+                      <span className="shrink-0 font-mono tabular-nums">
+                        {h.voteCount}/{voteThreshold}
+                      </span>
+                    </div>
+                    <h3 className="font-display font-bold text-lg leading-snug text-[var(--ink)] line-clamp-2">
+                      {h.name}
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--muted)]">
+                      <span>{h.format === 'online' ? 'Online' : h.location || 'In-person'}</span>
+                      {h.prizeText && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-[var(--ink)] tabular-nums">{h.prizeText}</span>
+                        </>
+                      )}
+                      {h.isSelected && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-[var(--teal)]">Selected</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="space-y-2.5">
+                    <div className="text-xs font-mono tabular-nums text-[var(--muted)]">
+                      {tab === 'archive' ? (
+                        `Closed ${formatDateShort(h.closedAt || h.submissionDeadline)}`
+                      ) : h.submissionDeadline ? (
+                        <LiveCountdown iso={h.submissionDeadline} fallbackNowMs={nowMs} />
+                      ) : (
+                        'Deadline TBD'
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--line)]/70">
+                      <div className="flex items-center gap-3 text-xs">
+                        {h.isSelected && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenTeamSpace(h.id)}
+                            className="font-semibold text-[var(--ink)] underline cursor-pointer"
+                          >
+                            Team
+                          </button>
+                        )}
+                        {officialHref && (
+                          <a
+                            href={officialHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[var(--muted)] hover:text-[var(--ink)] inline-flex items-center gap-1"
+                          >
+                            Rules
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                      {tab !== 'archive' && (
+                        <button
+                          type="button"
+                          onClick={() => handleVote(h.id)}
+                          className={`min-h-[34px] px-3.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            h.hasVoted
+                              ? 'border border-[var(--ink)] text-[var(--ink)] bg-[var(--surface-elevated)]'
+                              : 'accent-btn'
+                          }`}
+                        >
+                          {h.hasVoted ? 'Voted' : 'Vote'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         ) : (
           <div className="space-y-4">
             {filtered.slice(0, visibleCount).map((h, idx) => (
               <div
                 key={h.id}
                 className="hc-ticket-enter"
-                style={{ animationDelay: `${Math.min(idx, 10) * 45}ms` }}
+                style={{ animationDelay: `${Math.min(idx, 10) * 35}ms` }}
               >
                 <TicketRow
                   hackathon={h}

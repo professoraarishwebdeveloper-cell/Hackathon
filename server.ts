@@ -5,6 +5,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import {
   dbAll,
   dbGet,
@@ -100,6 +101,99 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 
+// Lightweight non-blocking gzip compression for API JSON payloads >= 1KB (zero extra deps)
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!acceptEncoding.includes('gzip') || req.method === 'HEAD') {
+    next();
+    return;
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    if (res.headersSent || res.getHeader('Content-Encoding')) {
+      return origJson(body);
+    }
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(body);
+    } catch {
+      return origJson(body);
+    }
+    const buf = Buffer.from(serialized, 'utf8');
+    if (buf.length < 1024) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', String(buf.length));
+      return res.end(buf);
+    }
+    zlib.gzip(buf, { level: zlib.constants.Z_DEFAULT_COMPRESSION }, (err, compressed) => {
+      if (err || res.headersSent) {
+        if (!res.headersSent) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(buf);
+        }
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', String(compressed.length));
+      res.end(compressed);
+    });
+    return res;
+  }) as Response['json'];
+  next();
+});
+
+// In-memory invalidatable snapshot cache for shared hackathon list queries (15s TTL)
+let hackathonsCacheVersion = 1;
+let sharedHackSnapshot: {
+  version: number;
+  builtAt: number;
+  rows: Array<{
+    id: number;
+    canonical_url: string;
+    official_url: string;
+    name: string;
+    organiser: string;
+    start_date: string | null;
+    submission_deadline: string | null;
+    format: 'online' | 'in-person';
+    location: string;
+    prize_text: string;
+    prize_amount: number | null;
+    participant_count: number | null;
+    categories: string;
+    summary: string;
+    source: string;
+    last_seen_at: string;
+    missed_syncs: number;
+    is_closed: number;
+    closed_at: string | null;
+    manual_selected: number;
+    selected_at: string | null;
+    is_major_override: number | null;
+    is_demo: number;
+    jitsi_room: string | null;
+    jitsi_started_by: number | null;
+    jitsi_started_at: string | null;
+    created_at: string;
+  }>;
+  votesByHack: Map<number, Array<{ id: number; displayName: string; role: string }>>;
+  tagsByHack: Map<number, string[]>;
+  usersById: Map<number, string>;
+  aiReviewsByHack: Map<
+    number,
+    { verdict: 'strong' | 'balanced' | 'risky'; summary: string; pros: string[]; cons: string[]; bestFit: string; generatedAt: string }
+  >;
+  prizeThreshold: number;
+  majorOrganisers: string[];
+} | null = null;
+
+function invalidateHackathonsCache(): void {
+  hackathonsCacheVersion += 1;
+  sharedHackSnapshot = null;
+}
+
 // Lightweight in-memory rate limiter for auth routes (no PII or secrets logged)
 const authBuckets = new Map<string, { count: number; resetAt: number }>();
 function rateLimitAuth(req: Request, res: Response, next: NextFunction): void {
@@ -184,6 +278,7 @@ app.get('/api/cron/sync', async (req: AuthedRequest, res: Response) => {
   }
 
   const summary = await runHackathonSync();
+  invalidateHackathonsCache();
   res.json({ ok: true, ...summary });
 });
 
@@ -437,64 +532,48 @@ async function generateDeadlineNotifications(userId: number): Promise<void> {
   }
 }
 
-async function serializeHackathons(currentUserId: number) {
-  const rows = await dbAll('SELECT * FROM hackathons ORDER BY id DESC') as Array<{
-    id: number;
-    canonical_url: string;
-    official_url: string;
-    name: string;
-    organiser: string;
-    start_date: string | null;
-    submission_deadline: string | null;
-    format: 'online' | 'in-person';
-    location: string;
-    prize_text: string;
-    prize_amount: number | null;
-    participant_count: number | null;
-    categories: string;
-    summary: string;
-    source: string;
-    last_seen_at: string;
-    missed_syncs: number;
-    is_closed: number;
-    closed_at: string | null;
-    manual_selected: number;
-    selected_at: string | null;
-    is_major_override: number | null;
-    is_demo: number;
-    jitsi_room: string | null;
-    jitsi_started_by: number | null;
-    jitsi_started_at: string | null;
-    created_at: string;
-  }>;
+async function getSharedHackathonsSnapshot() {
+  const now = Date.now();
+  if (sharedHackSnapshot && sharedHackSnapshot.version === hackathonsCacheVersion && now - sharedHackSnapshot.builtAt < 15_000) {
+    return sharedHackSnapshot;
+  }
 
-  const votes = await dbAll(`SELECT v.hackathon_id, u.id as user_id, u.display_name, u.role
-       FROM hackathon_votes v
-       JOIN users u ON u.id = v.user_id`) as Array<{ hackathon_id: number; user_id: number; display_name: string; role: string }>;
+  const [rows, votes, userTags, allUsers, aiReviewRows, prizeThresholdRaw, majorOrganisersRaw] = await Promise.all([
+    dbAll('SELECT * FROM hackathons ORDER BY id DESC'),
+    dbAll(`SELECT v.hackathon_id, u.id as user_id, u.display_name, u.role
+           FROM hackathon_votes v
+           JOIN users u ON u.id = v.user_id`),
+    dbAll(`SELECT hackathon_id, tag FROM hackathon_tags WHERE moderation_status = 'approved'`),
+    dbAll('SELECT id, display_name FROM users'),
+    dbAll('SELECT hackathon_id, verdict, summary, pros, cons, best_fit, generated_at FROM hackathon_ai_reviews'),
+    getConfig('prize_threshold', '10000'),
+    getJsonConfig<string[]>('major_organisers', ['Major League Hacking', 'MLH']),
+  ]);
 
   const votesByHack = new Map<number, Array<{ id: number; displayName: string; role: string }>>();
-  for (const v of votes) {
+  for (const v of votes as Array<{ hackathon_id: number; user_id: number; display_name: string; role: string }>) {
     const arr = votesByHack.get(v.hackathon_id) || [];
     arr.push({ id: v.user_id, displayName: v.display_name, role: v.role });
     votesByHack.set(v.hackathon_id, arr);
   }
 
-  const userTags = await dbAll(`SELECT hackathon_id, tag FROM hackathon_tags WHERE moderation_status = 'approved'`) as Array<{ hackathon_id: number; tag: string }>;
-
   const tagsByHack = new Map<number, string[]>();
-  for (const t of userTags) {
+  for (const t of userTags as Array<{ hackathon_id: number; tag: string }>) {
     const arr = tagsByHack.get(t.hackathon_id) || [];
     arr.push(t.tag);
     tagsByHack.set(t.hackathon_id, arr);
   }
 
   const usersById = new Map<number, string>();
-  const allUsers = await dbAll('SELECT id, display_name FROM users') as Array<{ id: number; display_name: string }>;
-  for (const u of allUsers) usersById.set(u.id, u.display_name);
+  for (const u of allUsers as Array<{ id: number; display_name: string }>) {
+    usersById.set(u.id, u.display_name);
+  }
 
-  const aiReviewRows = await dbAll(
-    'SELECT hackathon_id, verdict, summary, pros, cons, best_fit, generated_at FROM hackathon_ai_reviews'
-  ) as Array<{
+  const aiReviewsByHack = new Map<
+    number,
+    { verdict: 'strong' | 'balanced' | 'risky'; summary: string; pros: string[]; cons: string[]; bestFit: string; generatedAt: string }
+  >();
+  for (const r of aiReviewRows as Array<{
     hackathon_id: number;
     verdict: 'strong' | 'balanced' | 'risky';
     summary: string;
@@ -502,12 +581,7 @@ async function serializeHackathons(currentUserId: number) {
     cons: string;
     best_fit: string;
     generated_at: string;
-  }>;
-  const aiReviewsByHack = new Map<
-    number,
-    { verdict: 'strong' | 'balanced' | 'risky'; summary: string; pros: string[]; cons: string[]; bestFit: string; generatedAt: string }
-  >();
-  for (const r of aiReviewRows) {
+  }>) {
     let pros: string[] = [];
     let cons: string[] = [];
     try {
@@ -532,10 +606,23 @@ async function serializeHackathons(currentUserId: number) {
     });
   }
 
-  const prizeThreshold = Number(await getConfig('prize_threshold', '10000')) || 10000;
-  const majorOrganisers = (await getJsonConfig<string[]>('major_organisers', ['Major League Hacking', 'MLH']))
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean);
+  sharedHackSnapshot = {
+    version: hackathonsCacheVersion,
+    builtAt: now,
+    rows: rows as NonNullable<typeof sharedHackSnapshot>['rows'],
+    votesByHack,
+    tagsByHack,
+    usersById,
+    aiReviewsByHack,
+    prizeThreshold: Number(prizeThresholdRaw) || 10000,
+    majorOrganisers: majorOrganisersRaw.map((entry) => entry.trim().toLowerCase()).filter(Boolean),
+  };
+  return sharedHackSnapshot;
+}
+
+async function serializeHackathons(currentUserId: number) {
+  const { rows, votesByHack, tagsByHack, usersById, aiReviewsByHack, prizeThreshold, majorOrganisers } =
+    await getSharedHackathonsSnapshot();
 
   const nowMs = Date.now();
   return rows.map((h) => {
@@ -639,7 +726,7 @@ app.post('/api/auth/signup', rateLimitAuth, async (req: Request, res: Response) 
     return;
   }
 
-  const passwordHash = bcrypt.hashSync(password, 10);
+  const passwordHash = await bcrypt.hash(password, 10);
 
   try {
     const created = await dbTransaction(async (tx) => {
@@ -698,7 +785,7 @@ app.post('/api/auth/login', rateLimitAuth, async (req: Request, res: Response) =
 
   const user = await dbGet('SELECT * FROM users WHERE display_name = ? COLLATE NOCASE', [displayName]) as UserRow | undefined;
 
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
     res.status(401).json({ error: 'Incorrect display name or password.' });
     return;
   }
@@ -791,6 +878,11 @@ app.get('/api/team', requireAuth, async (req: AuthedRequest, res: Response) => {
 
 // ---------- Hackathons & Voting ----------
 app.get('/api/hackathons', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const etag = `W/"hc-${hackathonsCacheVersion}-u${req.user!.id}"`;
+  if (req.headers['if-none-match'] === etag && sharedHackSnapshot && sharedHackSnapshot.version === hackathonsCacheVersion && Date.now() - sharedHackSnapshot.builtAt < 15_000) {
+    res.status(304).end();
+    return;
+  }
   const hackathons = await serializeHackathons(req.user!.id);
   const meta = {
     demoMode: await getConfig('demo_mode', 'false') === 'true',
@@ -804,6 +896,8 @@ app.get('/api/hackathons', requireAuth, async (req: AuthedRequest, res: Response
     voteThreshold: VOTE_SELECT_THRESHOLD,
     maxMembers: MAX_TEAM_SIZE,
   };
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'private, no-cache');
   res.json({ hackathons, meta });
 });
 
@@ -859,6 +953,7 @@ app.post('/api/hackathons/:id/vote', requireAuth, async (req: AuthedRequest, res
     }
   });
 
+  invalidateHackathonsCache();
   const updated = (await serializeHackathons(req.user!.id)).find((h) => h.id === hackId);
   res.json({ hackathon: updated, voted, becameSelected });
 });
@@ -1023,6 +1118,7 @@ async function generateAndStoreHackathonReview(
     ]
   );
 
+  invalidateHackathonsCache();
   return {
     cached: false,
     aiReview: {
@@ -1130,6 +1226,7 @@ app.post('/api/hackathons/:id/tags', requireAuth, async (req: AuthedRequest, res
   await dbRun('INSERT INTO hackathon_tags (hackathon_id, user_id, tag, moderation_status, moderation_reason) VALUES (?, ?, ?, ?, ?)', [hackId, req.user!.id, tag, status, mod.reason]);
 
   if (status === 'approved') {
+    invalidateHackathonsCache();
     await logActivity(req.user!.display_name, `tagged '${hack.name}' with ${tag}`, req.user!.id, hackId);
   }
   res.status(201).json({ moderation: mod, status });
@@ -2637,6 +2734,7 @@ app.post('/api/admin/moderation/:type/:id', requireAuth, requireAdmin, async (re
     await dbRun(`DELETE FROM ${table} WHERE id = ?`, [id]);
     await logActivity(req.user!.display_name, `removed a flagged ${type.replace('_', ' ')}`, req.user!.id);
   }
+  invalidateHackathonsCache();
   res.json({ ok: true, queue: await collectModerationQueue() });
 });
 
@@ -2651,6 +2749,7 @@ app.post('/api/admin/hackathons/:id/select', requireAuth, requireAdmin, async (r
   await dbRun(`UPDATE hackathons SET manual_selected = ?, selected_at = CASE WHEN ? = 1 THEN datetime('now') ELSE selected_at END WHERE id = ?`, [selected ? 1 : 0,
     selected ? 1 : 0,
     id]);
+  invalidateHackathonsCache();
   await logActivity(req.user!.display_name, `${selected ? 'selected' : 'deselected'} '${h.name}'`, req.user!.id, id);
   res.json({ ok: true, selected });
 });
@@ -2679,12 +2778,14 @@ app.patch('/api/admin/config', requireAuth, requireAdmin, async (req: AuthedRequ
     const t = Math.max(0, Math.min(10000000, Math.round(Number(req.body.prizeThreshold) || 0)));
     await setConfig('prize_threshold', String(t));
   }
+  invalidateHackathonsCache();
   await logActivity(req.user!.display_name, 'updated workspace settings', req.user!.id);
   res.json({ ok: true });
 });
 
 app.post('/api/admin/sync', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
   const result = await runHackathonSync();
+  invalidateHackathonsCache();
   await logActivity(
     req.user!.display_name,
     result.fetchedCount > 0
@@ -2702,6 +2803,7 @@ app.post('/api/admin/demo', requireAuth, requireAdmin, async (req: AuthedRequest
   } else {
     await unloadDemoData(req.user!.id, req.user!.display_name);
   }
+  invalidateHackathonsCache();
   res.json({ ok: true, demoMode: enable });
 });
 
@@ -2719,7 +2821,7 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireAdmin, async
     res.status(404).json({ error: 'Member not found.' });
     return;
   }
-  const hash = bcrypt.hashSync(newPassword, 10);
+  const hash = await bcrypt.hash(newPassword, 10);
   await dbRun('UPDATE users SET password_hash = ? WHERE id = ?', [hash, userId]);
   await dbRun('DELETE FROM sessions WHERE user_id = ?', [userId]);
   await logActivity(req.user!.display_name, `reset password for ${target.display_name}`, req.user!.id);
@@ -2754,8 +2856,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '1y',
+        immutable: true,
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

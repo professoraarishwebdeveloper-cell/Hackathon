@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { memo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { AnimatePresence, motion, useMotionValue, useReducedMotion, useTransform } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import {
@@ -11,7 +11,8 @@ import {
   Plus,
   Sparkles,
 } from 'lucide-react';
-import { formatCountdown, formatDateShort, safeExternalHref } from '../lib/api';
+import { formatDateShort, safeExternalHref } from '../lib/api';
+import { LiveCountdown } from './LiveCountdown';
 import type { Hackathon } from '../types';
 
 interface TicketRowProps {
@@ -27,7 +28,7 @@ interface TicketRowProps {
   onMysteryToast?: (msg: string, tone?: 'ok' | 'warn' | 'error') => void;
 }
 
-export function TicketRow({
+export const TicketRow = memo(function TicketRow({
   hackathon,
   nowMs,
   voteThreshold,
@@ -303,13 +304,16 @@ export function TicketRow({
                   : 'text-[var(--muted)]'
               }`}
             >
-              {archiveMode
-                ? `Closed ${formatDateShort(hackathon.closedAt || hackathon.submissionDeadline)}`
-                : hackathon.submissionDeadline
-                ? `${formatCountdown(hackathon.submissionDeadline, nowMs)} · due ${formatDateShort(
-                    hackathon.submissionDeadline
-                  )}`
-                : 'Deadline TBD'}
+              {archiveMode ? (
+                `Closed ${formatDateShort(hackathon.closedAt || hackathon.submissionDeadline)}`
+              ) : hackathon.submissionDeadline ? (
+                <>
+                  <LiveCountdown iso={hackathon.submissionDeadline} fallbackNowMs={nowMs} className="font-mono" />
+                  {` · due ${formatDateShort(hackathon.submissionDeadline)}`}
+                </>
+              ) : (
+                'Deadline TBD'
+              )}
             </span>
             <button
               type="button"
@@ -461,4 +465,4 @@ export function TicketRow({
       </div>
     </article>
   );
-}
+});

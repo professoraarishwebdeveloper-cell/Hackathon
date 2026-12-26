@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Compass,
   Vote,
@@ -13,19 +13,23 @@ import {
   Check,
   Menu,
   Sparkles,
+  Search,
 } from 'lucide-react';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { apiFetch, ApiError, formatRelativeTime } from './lib/api';
-import { AuthGate } from './components/AuthGate';
-import { LoginMotion } from './components/LoginMotion';
 import { HackathonBoard } from './components/HackathonBoard';
-import { VotesView } from './components/VotesView';
-import { TeamSpace } from './components/TeamSpace';
-import { ResearchChat } from './components/ResearchChat';
-import { TasksKanban } from './components/TasksKanban';
-import { ProfileView } from './components/ProfileView';
-import { AdminPanel } from './components/AdminPanel';
+import { TabErrorBoundary } from './components/TabErrorBoundary';
+import { CommandPalette } from './components/CommandPalette';
 import { AmbientBackdrop, ScrollProgressBar, SecretVaultModal } from './components/MotionEffects';
+
+const AuthGate = lazy(() => import('./components/AuthGate').then((m) => ({ default: m.AuthGate })));
+const LoginMotion = lazy(() => import('./components/LoginMotion').then((m) => ({ default: m.LoginMotion })));
+const VotesView = lazy(() => import('./components/VotesView').then((m) => ({ default: m.VotesView })));
+const TeamSpace = lazy(() => import('./components/TeamSpace').then((m) => ({ default: m.TeamSpace })));
+const ResearchChat = lazy(() => import('./components/ResearchChat').then((m) => ({ default: m.ResearchChat })));
+const TasksKanban = lazy(() => import('./components/TasksKanban').then((m) => ({ default: m.TasksKanban })));
+const ProfileView = lazy(() => import('./components/ProfileView').then((m) => ({ default: m.ProfileView })));
+const AdminPanel = lazy(() => import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel })));
 import type {
   AuthStatus,
   BoardMeta,
@@ -85,6 +89,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [overdrive, setOverdrive] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
   const logoClicksRef = useRef<{ count: number; lastMs: number }>({ count: 0, lastMs: 0 });
   const konamiIdxRef = useRef(0);
 
@@ -188,7 +193,7 @@ export default function App() {
         refreshWorkspace();
         setPollTick((n) => n + 1);
       }
-    }, 10000);
+    }, 20_000);
 
     apiFetch('/api/heartbeat', { method: 'POST' }).catch(() => {});
     const hbId = window.setInterval(() => {
@@ -238,6 +243,19 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [user, pushToast]);
+
+  // Global Cmd/Ctrl+K command palette shortcut
+  useEffect(() => {
+    if (!user) return;
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, [user]);
 
   function handleLogoClick() {
     const now = Date.now();
@@ -310,26 +328,36 @@ export default function App() {
       refreshAuth();
     };
 
+    const routeFallback = (
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center p-6">
+        <div className="w-full max-w-md h-36 rounded-xl skeleton-pulse border border-[var(--line)]" />
+      </div>
+    );
+
     if (isClassicRoute) {
       return (
-        <AuthGate
-          authStatus={authStatus}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          onAuthenticated={handleAuthed}
-          onOpenMotion={() => navigateLogin(false)}
-        />
+        <Suspense fallback={routeFallback}>
+          <AuthGate
+            authStatus={authStatus}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onAuthenticated={handleAuthed}
+            onOpenMotion={() => navigateLogin(false)}
+          />
+        </Suspense>
       );
     }
 
     return (
-      <LoginMotion
-        authStatus={authStatus}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onAuthenticated={handleAuthed}
-        onSwitchToClassic={() => navigateLogin(true)}
-      />
+      <Suspense fallback={routeFallback}>
+        <LoginMotion
+          authStatus={authStatus}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onAuthenticated={handleAuthed}
+          onSwitchToClassic={() => navigateLogin(true)}
+        />
+      </Suspense>
     );
   }
 
@@ -364,6 +392,12 @@ export default function App() {
           overdrive ? 'hc-overdrive' : ''
         }`}
       >
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-3 focus:py-2 focus:rounded-lg focus:bg-[var(--surface)] focus:text-[var(--ink)] focus:border focus:border-[var(--accent-1)] focus:text-sm focus:font-semibold"
+        >
+          Skip to content
+        </a>
         <ScrollProgressBar />
         <AmbientBackdrop />
 
@@ -445,8 +479,21 @@ export default function App() {
               })}
             </nav>
 
-            {/* Right: Desktop dark toggle, notifications & user chip */}
+            {/* Right: Desktop search trigger, notifications, dark toggle & user chip */}
             <div className="hidden md:flex items-center gap-2 shrink-0">
+              <motion.button
+                type="button"
+                whileHover={{ y: -1 }}
+                whileTap={{ scale: 0.96 }}
+                onClick={() => setCmdOpen(true)}
+                aria-label="Open quick command palette"
+                title="Quick search (⌘K)"
+                className="h-9 px-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface)]/85 backdrop-blur flex items-center gap-2 hover:border-[var(--accent-1)] cursor-pointer text-[var(--muted)] hover:text-[var(--ink)] transition-colors"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span className="font-mono text-[11px]">⌘K</span>
+              </motion.button>
+
               <div className="relative">
                 <motion.button
                   type="button"
@@ -632,95 +679,107 @@ export default function App() {
         </header>
 
         {/* Main Content (1200px max width, 24px side padding) */}
-        <main className="relative z-10 flex-1 w-full max-w-[1200px] mx-auto px-6 pt-8 pb-24 md:pb-12">
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={activeTab}
-              initial={{ opacity: 0, y: 12, scale: 0.994 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -8, scale: 0.994 }}
-              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+        <main id="main-content" className="relative z-10 flex-1 w-full max-w-[1200px] mx-auto px-6 pt-8 pb-24 md:pb-12">
+          <TabErrorBoundary resetKey={activeTab}>
+            <Suspense
+              fallback={
+                <div className="space-y-4">
+                  <div className="h-10 w-60 rounded-lg skeleton-pulse border border-[var(--line)]" />
+                  <div className="h-32 rounded-xl skeleton-pulse border border-[var(--line)]" />
+                  <div className="h-32 rounded-xl skeleton-pulse border border-[var(--line)]" />
+                </div>
+              }
             >
-            {activeTab === 'board' && (
-              <HackathonBoard
-                hackathons={hackathons}
-                meta={boardMeta}
-                loading={boardLoading}
-                isAdmin={user.isAdmin}
-                onRefresh={refreshWorkspace}
-                onOpenTeamSpace={(id) => {
-                  setTeamSpaceHackId(id);
-                  setActiveTab('team');
-                }}
-                onOpenVotes={() => setActiveTab('votes')}
-                onGoToAdmin={() => setActiveTab('admin')}
-                onToast={pushToast}
-              />
-            )}
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.div
+                  key={activeTab}
+                  initial={{ opacity: 0, y: 12, scale: 0.994 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -8, scale: 0.994 }}
+                  transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                >
+                  {activeTab === 'board' && (
+                    <HackathonBoard
+                      hackathons={hackathons}
+                      meta={boardMeta}
+                      loading={boardLoading}
+                      isAdmin={user.isAdmin}
+                      onRefresh={refreshWorkspace}
+                      onOpenTeamSpace={(id) => {
+                        setTeamSpaceHackId(id);
+                        setActiveTab('team');
+                      }}
+                      onOpenVotes={() => setActiveTab('votes')}
+                      onGoToAdmin={() => setActiveTab('admin')}
+                      onToast={pushToast}
+                    />
+                  )}
 
-            {activeTab === 'votes' && (
-              <VotesView
-                hackathons={hackathons}
-                members={members}
-                meta={boardMeta}
-                loading={boardLoading}
-                onRefresh={refreshWorkspace}
-                onOpenTeamSpace={(id) => {
-                  setTeamSpaceHackId(id);
-                  setActiveTab('team');
-                }}
-                onBackToBoard={() => setActiveTab('board')}
-                onToast={pushToast}
-              />
-            )}
+                  {activeTab === 'votes' && (
+                    <VotesView
+                      hackathons={hackathons}
+                      members={members}
+                      meta={boardMeta}
+                      loading={boardLoading}
+                      onRefresh={refreshWorkspace}
+                      onOpenTeamSpace={(id) => {
+                        setTeamSpaceHackId(id);
+                        setActiveTab('team');
+                      }}
+                      onBackToBoard={() => setActiveTab('board')}
+                      onToast={pushToast}
+                    />
+                  )}
 
-            {activeTab === 'team' && (
-              <TeamSpace
-                initialHackathonId={teamSpaceHackId}
-                currentUser={user}
-                onToast={pushToast}
-                pollTick={pollTick}
-              />
-            )}
+                  {activeTab === 'team' && (
+                    <TeamSpace
+                      initialHackathonId={teamSpaceHackId}
+                      currentUser={user}
+                      onToast={pushToast}
+                      pollTick={pollTick}
+                    />
+                  )}
 
-            {activeTab === 'chat' && (
-              <ResearchChat
-                hackathons={hackathons}
-                isAdmin={user.isAdmin}
-                onGoToAdmin={() => setActiveTab('admin')}
-                onWorkspaceChanged={refreshWorkspace}
-                onToast={pushToast}
-              />
-            )}
+                  {activeTab === 'chat' && (
+                    <ResearchChat
+                      hackathons={hackathons}
+                      isAdmin={user.isAdmin}
+                      onGoToAdmin={() => setActiveTab('admin')}
+                      onWorkspaceChanged={refreshWorkspace}
+                      onToast={pushToast}
+                    />
+                  )}
 
-            {activeTab === 'tasks' && (
-              <TasksKanban
-                tasks={tasks}
-                members={members}
-                selectedHackathons={selectedHackathons}
-                onRefresh={refreshWorkspace}
-                onToast={pushToast}
-              />
-            )}
+                  {activeTab === 'tasks' && (
+                    <TasksKanban
+                      tasks={tasks}
+                      members={members}
+                      selectedHackathons={selectedHackathons}
+                      onRefresh={refreshWorkspace}
+                      onToast={pushToast}
+                    />
+                  )}
 
-            {activeTab === 'profile' && (
-              <ProfileView
-                user={user}
-                members={members}
-                onUserUpdated={setUser}
-                onRefreshTeam={refreshWorkspace}
-                onGoToAdmin={() => setActiveTab('admin')}
-                onLogout={handleLogout}
-                onToast={pushToast}
-              />
-            )}
+                  {activeTab === 'profile' && (
+                    <ProfileView
+                      user={user}
+                      members={members}
+                      onUserUpdated={setUser}
+                      onRefreshTeam={refreshWorkspace}
+                      onGoToAdmin={() => setActiveTab('admin')}
+                      onLogout={handleLogout}
+                      onToast={pushToast}
+                    />
+                  )}
 
-            {activeTab === 'admin' && user.isAdmin && (
-              <AdminPanel onGlobalRefresh={refreshWorkspace} onToast={pushToast} />
-            )}
-          </motion.div>
-        </AnimatePresence>
-      </main>
+                  {activeTab === 'admin' && user.isAdmin && (
+                    <AdminPanel onGlobalRefresh={refreshWorkspace} onToast={pushToast} />
+                  )}
+                </motion.div>
+              </AnimatePresence>
+            </Suspense>
+          </TabErrorBoundary>
+        </main>
 
         {/* Mobile Bottom Nav */}
         <nav
@@ -789,6 +848,22 @@ export default function App() {
             ))}
           </AnimatePresence>
         </div>
+
+        {/* Global Cmd/Ctrl+K Command Palette */}
+        <CommandPalette
+          open={cmdOpen}
+          onClose={() => setCmdOpen(false)}
+          hackathons={hackathons}
+          isAdmin={user.isAdmin}
+          theme={theme}
+          onNavigate={(tab) => setActiveTab(tab)}
+          onOpenTeamSpace={(id) => {
+            setTeamSpaceHackId(id);
+            setActiveTab('team');
+          }}
+          onToggleTheme={toggleTheme}
+          onRefresh={refreshWorkspace}
+        />
 
         {/* Hidden Crew Vault Mystery Modal */}
         <SecretVaultModal

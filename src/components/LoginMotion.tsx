@@ -89,6 +89,22 @@ function formatHms(ms: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function SyncCountdownText({ nextSyncAt }: { nextSyncAt?: string | null }) {
+  const fallbackTargetRef = useRef<number>(Date.now() + 4 * 3600 * 1000);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const realMs = nextSyncAt ? new Date(nextSyncAt).getTime() : NaN;
+  const target = !Number.isNaN(realMs) && realMs > nowMs ? realMs : fallbackTargetRef.current;
+  return <>{formatHms(Math.max(0, target - nowMs))}</>;
+}
+
 // Interactive constellation particles behind everything (24 particles, GPU-friendly 60fps canvas)
 function ConstellationCanvas({ theme, disabled }: { theme: 'light' | 'dark'; disabled: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -402,20 +418,6 @@ export function LoginMotion({
     }, 2500);
     return () => window.clearInterval(id);
   }, [prefersReduced]);
-
-  // Live countdown ticker using real nextSyncAt when available
-  const fallbackTargetRef = useRef<number>(Date.now() + 4 * 3600 * 1000);
-  const [nowMs, setNowMs] = useState(Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const nextSyncCountdown = useMemo(() => {
-    const realMs = authStatus.nextSyncAt ? new Date(authStatus.nextSyncAt).getTime() : NaN;
-    const target = !Number.isNaN(realMs) && realMs > nowMs ? realMs : fallbackTargetRef.current;
-    return formatHms(Math.max(0, target - nowMs));
-  }, [authStatus.nextSyncAt, nowMs]);
 
   const lastSyncLabel = authStatus.lastSyncAt
     ? `Last sync ${formatRelativeTime(authStatus.lastSyncAt)}`
@@ -977,7 +979,7 @@ export function LoginMotion({
                   color: 'var(--lm-ink)',
                 }}
               >
-                Next sync in {nextSyncCountdown}
+                Next sync in <SyncCountdownText nextSyncAt={authStatus.nextSyncAt} />
               </span>
               <div
                 className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-xs"
